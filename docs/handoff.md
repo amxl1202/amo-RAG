@@ -15,6 +15,26 @@
 
 ---
 
+## 环境提示（本机特有，不是项目问题）
+
+**`node_modules` 里的可执行文件被安全策略拦截**：`esbuild.exe` 能跑 `--version`，但读不了任何文件
+（`Cannot read file "package.json": winapi error #5`），表现为 `npm run build` / `npm run dev` 直接失败。
+`npm ci` 重装、`--configLoader native` 都救不回来；把同一个二进制复制到 `%TEMP%` 再跑就正常 ——
+说明是**路径级**拦截，不是依赖损坏。
+
+绕过：
+
+```bash
+ESBUILD_BINARY_PATH="C://Users//<你>//AppData//Local//Temp//esbuild.exe" npm run build
+```
+
+长期解法：安全中心里把 `web/node_modules/@esbuild/win32-x64/esbuild.exe` 加入允许列表。
+
+> 诊断顺序：先 `./node_modules/.bin/esbuild --version`（能过），再让它读一个文件（过不了），
+> 就能把"依赖坏了"和"被策略拦了"分开。我在这上面先重装了两遍依赖，白花 40 分钟。
+
+---
+
 ## 环境怎么起
 
 ```bash
