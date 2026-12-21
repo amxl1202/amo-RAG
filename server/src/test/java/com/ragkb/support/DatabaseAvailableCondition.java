@@ -6,14 +6,14 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URI;
 
 /**
  * 数据库不可达时跳过依赖真库的测试类。
  *
  * <h2>为什么需要它,而不是在测试里用 Assumptions</h2>
- * 对本项目其余真库测试,{@code Assumptions} 够用 —— 它们自己建 {@code JdbcTemplate},
- * 连不上就在用例里 skip。但 {@code @SpringBootTest} 的容器在<b>用例执行之前</b>就加载了,
- * 连不上库时整个类会变成 7 个 Error,构建直接红。
+ * 全部 PostgreSQL 测试共用容器级条件;端口通了之后,连接认证或 SQL 错误都应失败。
+ * {@code @SpringBootTest} 需要在容器加载之前判断数据库可用性。
  *
  * <h2>为什么条件是"端口能连通"而不是"能查到表"</h2>
  * 这个判断只为一个目的:区分"没开 Docker"(该跳过)与"库起了但代码有问题"(该红)。
@@ -31,7 +31,7 @@ import java.net.Socket;
  *
  * <h2>为什么用 ExecutionCondition 而不是 @EnabledIf</h2>
  * JUnit 的容器级判断在 Spring 扩展之前求值,所以它能在上下文加载之前拦住这个类。
- * 端口来自 {@code DB_PORT}(默认 5433),与 {@code dev-db.sh} 暴露的端口一致。
+ * 连接地址与应用的 DB_URL 对齐,默认使用 dev-db.sh 的 5433。
  */
 public class DatabaseAvailableCondition implements ExecutionCondition {
 
@@ -40,9 +40,10 @@ public class DatabaseAvailableCondition implements ExecutionCondition {
 
     @Override
     public ConditionEvaluationResult evaluateExecutionCondition(ExtensionContext context) {
-        int port = Integer.parseInt(System.getenv().getOrDefault("DB_HOST_PORT", DEFAULT_PORT));
+        URI address = URI.create(databaseUrl().substring("jdbc:".length()));
+        int port = address.getPort() == -1 ? 5432 : address.getPort();
         try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress("127.0.0.1", port), TIMEOUT_MILLIS);
+            socket.connect(new InetSocketAddress(address.getHost(), port), TIMEOUT_MILLIS);
             return ConditionEvaluationResult.enabled("数据库端口 " + port + " 可连通");
         } catch (Exception e) {
             if (requireDatabase()) {
@@ -56,9 +57,15 @@ public class DatabaseAvailableCondition implements ExecutionCondition {
     }
 
     /** 是否要求"必须有库"。环境变量或系统属性任一为真即可,便于本地与 CI 各用各的方式。 */
-    private static boolean requireDatabase() {
+    static boolean requireDatabase() {
         String env = System.getenv("REQUIRE_DB");
         String property = System.getProperty("require.db");
-        return "1".equals(env) || "true".equalsIgnoreCase(env) || "true".equalsIgnoreCase(property);
+        return "1".equals(env) || "true".equalsIgnoreCase(env)
+                || "1".equals(property) || "true".equalsIgnoreCase(property);
+    }
+
+    public static String databaseUrl() {
+        String port = System.getenv().getOrDefault("DB_HOST_PORT", DEFAULT_PORT);
+        return System.getenv().getOrDefault("DB_URL", "jdbc:postgresql://localhost:" + port + "/rag_kb");
     }
 }

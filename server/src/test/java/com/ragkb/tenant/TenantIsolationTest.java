@@ -1,6 +1,8 @@
 package com.ragkb.tenant;
 
+import com.ragkb.auth.AuthPrincipal;
 import com.ragkb.document.mapper.DocumentMapper;
+import com.ragkb.qa.QaStreamRegistry;
 import com.ragkb.retrieval.JdbcKeywordRetriever;
 import com.ragkb.support.DatabaseAvailableCondition;
 import org.junit.jupiter.api.DisplayName;
@@ -53,6 +55,9 @@ class TenantIsolationTest {
     @Autowired
     private DocumentMapper documentMapper;
 
+    @Autowired
+    private QaStreamRegistry streamRegistry;
+
     private long insertDocument(String sha256, long tenantId) {
         jdbc.update("INSERT INTO documents (original_name, sha256, file_size, storage_path, status, tenant_id) "
                         + "VALUES (?, ?, ?, ?, 'CHUNKED', ?)",
@@ -100,6 +105,31 @@ class TenantIsolationTest {
     private void cleanUp(String sha256) {
         jdbc.update("DELETE FROM documents WHERE sha256 = ?", sha256);
         jdbc.update("DELETE FROM users WHERE username LIKE 'iso_%'");
+    }
+
+    @Test
+    @DisplayName("SSE 续传只允许创建该流的用户,非法访问统一返回 404")
+    void streamReplayRequiresOwner() throws Exception {
+        String username = "iso_stream_" + System.nanoTime();
+        try {
+            String ownerToken = tokenFor(username, 1L);
+            long userId = jdbc.queryForObject("SELECT id FROM users WHERE username = ?", Long.class, username);
+            String streamId = streamRegistry.open(new AuthPrincipal(userId, username, "USER", 1L));
+            streamRegistry.append(streamId, "final", "{\"answer\":\"private-answer\"}");
+            streamRegistry.finish(streamId);
+            String path = "/api/qa/stream/" + streamId + "?lastEventId=0";
+
+            String sameTenant = tokenFor(username + "_same", 1L);
+            String otherTenant = tokenFor(username + "_other", 2L);
+            assertThat(get(path, sameTenant).statusCode()).isEqualTo(404);
+            assertThat(get(path, otherTenant).statusCode()).isEqualTo(404);
+
+            HttpResponse<String> replay = get(path, ownerToken);
+            assertThat(replay.statusCode()).as(replay.body()).isEqualTo(200);
+            assertThat(replay.body()).contains("event:final", "private-answer");
+        } finally {
+            cleanUp("stream-" + username);
+        }
     }
 
     @Test
@@ -224,12 +254,15 @@ class TenantIsolationTest {
     @DisplayName("指标聚合按租户过滤:统计不能把别家的用量与成本告诉你")
     void metricsAreTenantScoped() throws Exception {
         long marker = 999_999L;
+        long tenant1 = 1000 + (System.nanoTime() & 0x3fffffff);
+        long tenant2 = tenant1 + 1;
         try {
             // 造一条"一眼能认出来"的租户 2 记录:token 数取一个不可能自然出现的值
-            jdbc.update("INSERT INTO qa_records (question, status, prompt_tokens, tenant_id) "
-                    + "VALUES ('聚合隔离探针', 'ANSWERED', ?, 2)", (int) marker);
-            String token1 = tokenFor("iso_m1_" + System.nanoTime(), 1L);
-            String token2 = tokenFor("iso_m2_" + System.nanoTime(), 2L);
+            jdbc.update("INSERT INTO qa_records (question, status, prompt_tokens, tenant_id, "
+                    + "check_attempts, check_invalid_outputs, check_invalid_index_outputs, stream_disconnected) "
+                    + "VALUES ('聚合隔离探针', 'ANSWERED', ?, ?, 2, 1, 1, true)", (int) marker, tenant2);
+            String token1 = tokenFor("iso_m1_" + System.nanoTime(), tenant1);
+            String token2 = tokenFor("iso_m2_" + System.nanoTime(), tenant2);
 
             String asTenant1 = get("/api/metrics/summary?days=1", token1).body();
             String asTenant2 = get("/api/metrics/summary?days=1", token2).body();
@@ -239,9 +272,12 @@ class TenantIsolationTest {
                     .doesNotContain(String.valueOf(marker));
             assertThat(asTenant2)
                     .as("租户 2 自己能统计到,说明过滤生效而不是查了个空")
-                    .contains(String.valueOf(marker));
+                    .contains(String.valueOf(marker), "\"checkRetriedQuestions\":1",
+                            "\"checkRecoveredQuestions\":1", "\"checkInvalidIndexQuestions\":1",
+                            "\"disconnectedStreamTokens\":" + marker);
+            assertThat(asTenant1).contains("\"checkRetriedQuestions\":0", "\"disconnectedStreamTokens\":0");
         } finally {
-            jdbc.update("DELETE FROM qa_records WHERE prompt_tokens = ?", (int) marker);
+            jdbc.update("DELETE FROM qa_records WHERE prompt_tokens = ? AND tenant_id = ?", (int) marker, tenant2);
             jdbc.update("DELETE FROM users WHERE username LIKE 'iso_%'");
         }
     }

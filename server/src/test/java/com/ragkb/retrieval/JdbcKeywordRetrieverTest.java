@@ -1,7 +1,8 @@
 package com.ragkb.retrieval;
 
 import com.ragkb.vector.ScoredChunk;
-import org.junit.jupiter.api.Assumptions;
+import com.ragkb.support.DatabaseAvailableCondition;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -18,15 +19,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * 必须连真库:ILIKE 与 {@code %} 运算符、以及中文三元组的实际行为，
  * 在内存里造不出来。库不可用时整类跳过。
  */
+@ExtendWith(DatabaseAvailableCondition.class)
 class JdbcKeywordRetrieverTest {
-
-    private static final String URL = "jdbc:postgresql://localhost:5433/rag_kb";
 
     private static JdbcTemplate connect() {
         PGSimpleDataSource dataSource = new PGSimpleDataSource();
-        dataSource.setUrl(URL);
-        dataSource.setUser("postgres");
-        dataSource.setPassword("rag123456");
+        dataSource.setUrl(DatabaseAvailableCondition.databaseUrl());
+        dataSource.setUser(System.getenv().getOrDefault("DB_USERNAME", "postgres"));
+        dataSource.setPassword(System.getenv().getOrDefault("DB_PASSWORD", "rag123456"));
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         jdbc.queryForObject("SELECT 1", Integer.class);
         return jdbc;
@@ -57,13 +57,7 @@ class JdbcKeywordRetrieverTest {
     @Test
     @DisplayName("ILIKE 能召回中文子串,且按命中位置排前")
     void ilikeFindsChineseSubstring() {
-        JdbcTemplate jdbc;
-        try {
-            jdbc = connect();
-        } catch (RuntimeException e) {
-            Assumptions.abort("本地 PostgreSQL 不可用,跳过: " + e.getMessage());
-            return;
-        }
+        JdbcTemplate jdbc = connect();
         long documentId = 0;
         try {
             documentId = insertDocument(jdbc);
@@ -86,13 +80,7 @@ class JdbcKeywordRetrieverTest {
     @Test
     @DisplayName("TRGM 模式的候选集是 ILIKE 的超集,排序按 similarity")
     void trgmIsSupersetOfIlike() {
-        JdbcTemplate jdbc;
-        try {
-            jdbc = connect();
-        } catch (RuntimeException e) {
-            Assumptions.abort("本地 PostgreSQL 不可用,跳过");
-            return;
-        }
+        JdbcTemplate jdbc = connect();
         long documentId = 0;
         try {
             documentId = insertDocument(jdbc);
@@ -118,13 +106,7 @@ class JdbcKeywordRetrieverTest {
     @Test
     @DisplayName("空查询与非法限额直接返回空,不查库")
     void blankQueryReturnsEmpty() {
-        JdbcTemplate jdbc;
-        try {
-            jdbc = connect();
-        } catch (RuntimeException e) {
-            Assumptions.abort("本地 PostgreSQL 不可用,跳过");
-            return;
-        }
+        JdbcTemplate jdbc = connect();
         JdbcKeywordRetriever retriever = new JdbcKeywordRetriever(jdbc, JdbcKeywordRetriever.Mode.ILIKE);
 
         assertThat(retriever.search("   ", 5, 1L)).isEmpty();

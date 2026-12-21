@@ -1,6 +1,7 @@
 package com.ragkb.vector;
 
-import org.junit.jupiter.api.Assumptions;
+import com.ragkb.support.DatabaseAvailableCondition;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -20,17 +21,16 @@ import static org.assertj.core.api.Assertions.within;
  * {@code <=>} 是"距离"还是"相似度"、以及 {@code ?::vector} 的类型转换能不能被 pgvector 接受。
  * 这两处写错都不会编译失败,只会让检索结果整体反过来或者直接抛类型错误。
  *
- * 库连不上时整类跳过(用 Assumptions),这样没有 Docker 的环境也能跑其余测试。
+ * 库端口不可达时由统一条件决定跳过或失败,连接成功后的错误直接让测试失败。
  */
+@ExtendWith(DatabaseAvailableCondition.class)
 class JdbcVectorStoreRepositoryTest {
-
-    private static final String URL = "jdbc:postgresql://localhost:5433/rag_kb";
 
     private static JdbcTemplate connect() {
         PGSimpleDataSource dataSource = new PGSimpleDataSource();
-        dataSource.setUrl(URL);
-        dataSource.setUser("postgres");
-        dataSource.setPassword("rag123456");
+        dataSource.setUrl(DatabaseAvailableCondition.databaseUrl());
+        dataSource.setUser(System.getenv().getOrDefault("DB_USERNAME", "postgres"));
+        dataSource.setPassword(System.getenv().getOrDefault("DB_PASSWORD", "rag123456"));
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         jdbc.queryForObject("SELECT 1", Integer.class);
         return jdbc;
@@ -53,13 +53,7 @@ class JdbcVectorStoreRepositoryTest {
     @Test
     @DisplayName("写入后能按余弦相似度取回,且 <=> 的语义没有搞反")
     void savesAndSearchesByCosineSimilarity() {
-        JdbcTemplate jdbc;
-        try {
-            jdbc = connect();
-        } catch (RuntimeException e) {
-            Assumptions.abort("本地 PostgreSQL 不可用,跳过集成测试: " + e.getMessage());
-            return;
-        }
+        JdbcTemplate jdbc = connect();
 
         long documentId = 0;
         try {
@@ -94,13 +88,7 @@ class JdbcVectorStoreRepositoryTest {
     @Test
     @DisplayName("同一个切片重复写入是覆盖,且检索只在当前模型内进行")
     void upsertDoesNotDuplicateAndSearchIsModelScoped() {
-        JdbcTemplate jdbc;
-        try {
-            jdbc = connect();
-        } catch (RuntimeException e) {
-            Assumptions.abort("本地 PostgreSQL 不可用,跳过集成测试");
-            return;
-        }
+        JdbcTemplate jdbc = connect();
 
         long documentId = 0;
         try {
@@ -133,13 +121,7 @@ class JdbcVectorStoreRepositoryTest {
     @Test
     @DisplayName("限额为 0 或向量为空时不查库")
     void emptyArgumentsReturnEmpty() {
-        JdbcTemplate jdbc;
-        try {
-            jdbc = connect();
-        } catch (RuntimeException e) {
-            Assumptions.abort("本地 PostgreSQL 不可用,跳过集成测试");
-            return;
-        }
+        JdbcTemplate jdbc = connect();
         JdbcVectorStoreRepository repository = new JdbcVectorStoreRepository(jdbc, "text-embedding-v3");
 
         assertThat(repository.search(unit(0), 0, 1L)).isEmpty();
