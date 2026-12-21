@@ -11,7 +11,9 @@ public interface FileStorage {
     /**
      * 保存文件内容,返回存储系统内部的相对路径。
      *
-     * @param digestHex 内容 SHA-256(hex 小写),存储层用它做内容寻址,同名即同内容
+     * 每次成功保存都拥有独立路径,调用者可以在元数据插入失败时安全删除它。
+     *
+     * @param digestHex 内容 SHA-256(hex 小写),用于标识文件内容
      * @param extension 扩展名(不含点),如 "pdf"
      * @param content   文件字节流,由调用方负责关闭
      */

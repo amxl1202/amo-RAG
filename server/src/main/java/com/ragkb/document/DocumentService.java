@@ -28,7 +28,7 @@ import java.util.TreeSet;
  * 上传链路:校验 → 流式计算 SHA-256(写临时文件)→ 查重 → 落盘 → 入库。
  *
  * 失败补偿的取舍:
- * - 落盘成功但入库失败 → 删掉刚写的文件(确认没有记录指向它),保持"磁盘/DB 一致";
+ * - 落盘成功但入库失败 → 删掉本次上传独占的文件,保持"磁盘/DB 一致";
  * - 入库成功后的任何失败不回滚文件,状态机走 FAILED,文件仍然有主。
  * 并发同传同一文件:靠 sha256 唯一索引兜底,后到者收到 DuplicateKeyException 转 409。
  */
@@ -106,10 +106,11 @@ public class DocumentService {
             try {
                 documentMapper.insert(entity);
             } catch (DuplicateKeyException e) {
-                // 并发上传同一文件:另一请求已入库。文件内容相同(内容寻址),无需清理
+                // 另一请求已入库;其文件与本次上传各自独立,可以清理本次落盘。
+                fileStorage.delete(stored.storagePath());
                 throw ApiException.conflict("文件已存在(并发上传)");
             } catch (RuntimeException e) {
-                // 入库失败且无记录指向该文件 → 回滚落盘,否则留下永远查不到的孤儿文件
+                // 入库失败 → 回滚本次独占的落盘文件,无需跨租户查询文件引用
                 fileStorage.delete(stored.storagePath());
                 throw e;
             }
@@ -171,7 +172,7 @@ public class DocumentService {
         java.util.List<DocumentEntity> items = documentMapper.selectList(condition
                 // 显式拼 limit/offset:项目没有装配分页插件,多引一个拦截器只为这一处不值当;
                 // 两个值都已在上面收敛成受控整数,不存在注入面
-                .orderByDesc(DocumentEntity::getCreatedAt)
+                .orderByDesc(DocumentEntity::getCreatedAt, DocumentEntity::getId)
                 .last("LIMIT " + safeSize + " OFFSET " + (long) (safePage - 1) * safeSize));
         return new com.ragkb.common.PageResult<>(items, total, safePage, safeSize);
     }
