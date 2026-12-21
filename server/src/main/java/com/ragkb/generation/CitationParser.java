@@ -69,6 +69,7 @@ public class CitationParser {
         StringBuilder plain = new StringBuilder();
         List<Citation> sentenceCitations = new ArrayList<>();
         boolean sentenceHasUnknown = false;
+        int deferredSentenceEnd = -1;
 
         int i = 0;
         while (i < answer.length()) {
@@ -91,17 +92,25 @@ public class CitationParser {
                     }
                 }
                 if (allKnown) {
-                    display.append(answer, i, marker.end());
                     for (Citation citation : resolved) {
+                        // 展示协议统一为独立的 [E1] 标记,前端无需再次猜测括号和编号格式。
+                        String canonical = "[" + citation.label() + "]";
+                        display.append(canonical);
+                        sanitized.append(canonical);
                         if (sentenceCitations.stream()
                                 .noneMatch(existing -> existing.label().equalsIgnoreCase(citation.label()))) {
                             sentenceCitations.add(citation);
                         }
                         cited.putIfAbsent(citation.label(), citation);
                     }
-                    sanitized.append(answer, i, marker.end());
                 }
                 i = marker.end();
+                if (i == deferredSentenceEnd) {
+                    flush(sentences, raw, display, plain, sentenceCitations, sentenceHasUnknown);
+                    sentenceCitations = new ArrayList<>();
+                    sentenceHasUnknown = false;
+                    deferredSentenceEnd = -1;
+                }
                 continue;
             }
 
@@ -112,6 +121,18 @@ public class CitationParser {
             sanitized.append(c);
             i++;
             if (isSentenceEnd(answer, i - 1, c)) {
+                // “1. 正文”中的序号不是单独的事实,否则会被待校验句子错误计数。
+                if (c == '.' && plain.toString().strip().matches("\\d{1,3}\\.")) {
+                    continue;
+                }
+                // 模型也会写成“结论。[E1]”。同一行紧跟未引用句的标记应归到该句,
+                // 否则它会成为孤立引用或被误绑到下一句话。
+                int trailingEnd = c == '\n' || !sentenceCitations.isEmpty()
+                        ? i : trailingCitationEnd(answer, i);
+                if (trailingEnd > i) {
+                    deferredSentenceEnd = trailingEnd;
+                    continue;
+                }
                 flush(sentences, raw, display, plain, sentenceCitations, sentenceHasUnknown);
                 sentenceCitations = new ArrayList<>();
                 sentenceHasUnknown = false;
@@ -192,7 +213,25 @@ public class CitationParser {
             return true;
         }
         // 英文句点只在后面是空白或结尾时才算句末,否则会把 3.14 / example.com 切断
-        return c == '.' && (index + 1 == text.length() || Character.isWhitespace(text.charAt(index + 1)));
+        return c == '.' && (index + 1 == text.length() || Character.isWhitespace(text.charAt(index + 1))
+                || markerAt(text, index + 1) != null);
+    }
+
+    private static int trailingCitationEnd(String text, int start) {
+        int end = start;
+        int cursor = start;
+        while (cursor < text.length()) {
+            char c = text.charAt(cursor);
+            if (Character.isWhitespace(c) && c != '\n' && c != '\r') {
+                cursor++;
+                continue;
+            }
+            Marker marker = markerAt(text, cursor);
+            if (marker == null) break;
+            end = marker.end();
+            cursor = end;
+        }
+        return end;
     }
 
     private static void flush(List<ParsedSentence> sentences, StringBuilder raw, StringBuilder display,

@@ -48,8 +48,10 @@ public record QaAnswer(
         int checkCompletionTokens,
         long retrievalMillis,
         long answerMillis,
-        /** 生成用的模型名;拒答与失败路径为 null。metrics 要按模型分组时必须靠它。 */
-        String model) {
+        /** 生成用的模型名;未完成生成时为 null。 */
+        String model,
+        /** 失败时是否值得重新发起问答。 */
+        boolean retryable) {
 
     public enum Status {
         /** 正常作答。 */

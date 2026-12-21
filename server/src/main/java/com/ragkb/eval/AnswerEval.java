@@ -24,6 +24,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -66,6 +68,9 @@ public final class AnswerEval {
      * 不跟随登录用户 —— 评估不是"某个人的会话",而是一次离线回归。
      */
     private static final long EVAL_TENANT = 1L;
+    // 历史回答质量的发布参考下限;不足时报告真实数字并保持非零退出码。
+    private static final double MIN_CITATION_PRECISION = 96.0 / 112;
+    private static final double MIN_SELF_CHECK_RATE = 60.0 / 62;
 
     private static final Path DEFAULT_CASES = Path.of("samples", "eval", "cases.json");
     private static final Path DOT_ENV = Path.of(".env");
@@ -79,14 +84,21 @@ public final class AnswerEval {
                               int citationTotal, int citationCorrect) {
     }
 
+    private record Diagnostic(String id, String draft, String status, String reason, String answer,
+                              EvidenceEvaluator.Verdict verdict, List<String> unknownLabels) {
+    }
+
     public static void main(String[] args) throws IOException {
         Path casesPath = DEFAULT_CASES;
+        Path diagnosticsPath = null;
         EvidenceEvaluator.Thresholds thresholds = EvidenceEvaluator.Thresholds.calibrated();
         for (String arg : args) {
             if (arg.startsWith("--thresholds=")) {
                 String[] parts = arg.substring("--thresholds=".length()).split(",");
                 thresholds = new EvidenceEvaluator.Thresholds(
                         Double.parseDouble(parts[0].trim()), Double.parseDouble(parts[1].trim()));
+            } else if (arg.startsWith("--diagnostics=")) {
+                diagnosticsPath = Path.of(arg.substring("--diagnostics=".length()));
             } else {
                 casesPath = Path.of(arg);
             }
@@ -102,6 +114,15 @@ public final class AnswerEval {
         }
 
         JdbcTemplate jdbc = new JdbcTemplate(dataSource(dotEnv));
+        Long vectorCount = jdbc.queryForObject("""
+                SELECT count(*) FROM chunk_embeddings e
+                JOIN document_chunks c ON c.id = e.chunk_id
+                JOIN documents d ON d.id = c.document_id
+                WHERE d.tenant_id = ? AND e.model = ?
+                """, Long.class, EVAL_TENANT, DotEnv.get(dotEnv, "EMBEDDING_MODEL", EmbeddingProperties.DEFAULT_MODEL));
+        if (vectorCount == null || vectorCount == 0) {
+            throw new IllegalStateException("评估租户缺少当前模型的向量,请先准备原始评估语料");
+        }
         EmbeddingClient embeddingClient = embeddingClient(dotEnv, apiKey);
         String embeddingModel = DotEnv.get(dotEnv, "EMBEDDING_MODEL", EmbeddingProperties.DEFAULT_MODEL);
         VectorRetriever vectorRetriever = new VectorRetriever(embeddingClient,
@@ -128,13 +149,21 @@ public final class AnswerEval {
         System.out.println("-".repeat(96));
 
         List<CaseResult> results = new ArrayList<>();
+        List<Diagnostic> diagnostics = new ArrayList<>();
         for (EvalCase evalCase : dataset.cases()) {
-            QaAnswer answer = service.ask(evalCase.question(), EVAL_TENANT);
+            StringBuilder draft = new StringBuilder();
+            QaAnswer answer = service.ask(evalCase.question(), EVAL_TENANT, draft::append);
             double top1 = answer.gate().vectorTop1();
             double coverage = answer.gate().keywordCoverage();
             int total = answer.citations().size();
             int correct = countCorrectCitations(evalCase, answer);
             results.add(new CaseResult(evalCase, answer, top1, coverage, total, correct));
+            if (diagnosticsPath != null && (answer.status() == QaAnswer.Status.FAILED
+                    || (evalCase.shouldRefuse() != (answer.status() == QaAnswer.Status.REFUSED))
+                    || correct < total)) {
+                diagnostics.add(new Diagnostic(evalCase.id(), draft.toString(), answer.status().name(),
+                        answer.reason().name(), answer.text(), answer.verdict(), answer.unknownLabels()));
+            }
             System.out.printf("%-6s %-7s %6.3f %7.3f %-7s %s%n",
                     evalCase.id(), evalCase.shouldRefuse() ? "是" : "否", top1, coverage,
                     answer.status(), describe(evalCase, answer, correct, total));
@@ -160,9 +189,24 @@ public final class AnswerEval {
             System.out.printf("  通道故障     %d 题(已从拒答指标中剔除 —— 检索不完整不能算模型表现)%n",
                     metrics.degradedCases);
         }
+        if (metrics.failedCases > 0) {
+            System.out.printf("  问答失败     %d 题(本次评估未通过)%n", metrics.failedCases);
+        }
+        System.out.printf("  自检执行     %d 题,最终失败 %d,输出异常 %d(其中序号异常 %d)%n",
+                metrics.checkedCases, metrics.unavailableCases, metrics.invalidOutputCases, metrics.invalidIndexCases);
+        System.out.printf("  自检恢复     %d/%d 题,恢复率 %.4f%n", metrics.recoveredCases, metrics.retriedCases,
+                ratio(metrics.recoveredCases, metrics.retriedCases));
+        System.out.printf("  发布门槛     引用正确率≥%.4f,自检通过率≥%.4f,文档外全拒且文档内无误拒、无失败及降级%n",
+                MIN_CITATION_PRECISION, MIN_SELF_CHECK_RATE);
+        System.out.println("  发布评估     " + (metrics.passed() ? "通过" : "未通过"));
         System.out.printf("  用量         生成 %d + 自检 %d = %d token,耗时 %.1f 秒%n",
                 metrics.totalTokens - metrics.selfCheckTokens, metrics.selfCheckTokens,
                 metrics.totalTokens, metrics.totalMillis / 1000.0);
+        if (diagnosticsPath != null) {
+            // 只按显式参数落本地,便于定位误拒/错引;原始候选文本不进入常规评估摘要。
+            Files.writeString(diagnosticsPath, tools.jackson.databind.json.JsonMapper.builder().build()
+                    .writerWithDefaultPrettyPrinter().writeValueAsString(diagnostics), StandardOpenOption.CREATE_NEW);
+        }
         System.exit(metrics.passed() ? 0 : 1);
     }
 
@@ -196,19 +240,16 @@ public final class AnswerEval {
 
     /** 单题一行的说明文字,失败原因要能一眼看出是"拒了不该拒的"还是"引了不该引的"。 */
     private static String describe(EvalCase evalCase, QaAnswer answer, int correct, int total) {
+        if (answer.verdict() != null && answer.verdict().unavailable()) {
+            return "自检不可用(定稿未发布)";
+        }
         if (answer.status() == QaAnswer.Status.FAILED) {
             return "调用或通道故障";
-        }
-        if (answer.verdict() != null && answer.verdict().unavailable()) {
-            return "自检不可用(已保留原答案)";
         }
         if (evalCase.shouldRefuse()) {
             return answer.status() == QaAnswer.Status.REFUSED
                     ? "正确拒答(" + answer.reason() + ")"
                     : "应拒答却作答了";
-        }
-        if (answer.status() == QaAnswer.Status.FAILED) {
-            return "模型调用失败";
         }
         if (answer.status() == QaAnswer.Status.REFUSED) {
             return "误拒(" + answer.reason() + ")";
@@ -224,11 +265,16 @@ public final class AnswerEval {
                            double refusalAccuracy, int correctRefusals, int outOfScope,
                            double falseRefusalRate, int falseRefusals, int inScope,
                            int unknownLabels, int totalTokens, long totalMillis, int degradedCases,
-                           int unavailableCases, int selfCheckTokens) {
+                           int unavailableCases, int selfCheckTokens, int failedCases,
+                           int checkedCases, int invalidOutputCases, int invalidIndexCases, int retriedCases,
+                           int recoveredCases) {
 
         /** 两个阈值下的硬性验收:文档外全拒、文档内 0 误拒。 */
         boolean passed() {
-            return outOfScope > 0 && correctRefusals == outOfScope && falseRefusals == 0;
+            return outOfScope > 0 && correctRefusals == outOfScope && falseRefusals == 0
+                    && failedCases == 0 && degradedCases == 0
+                    && citationPrecision >= MIN_CITATION_PRECISION
+                    && answerSupportRate >= MIN_SELF_CHECK_RATE;
         }
     }
 
@@ -247,9 +293,18 @@ public final class AnswerEval {
         int degraded = 0;
         int unavailable = 0;
         int selfCheckTokens = 0;
+        int failed = 0;
+        int checked = 0;
+        int invalidOutput = 0;
+        int invalidIndex = 0;
+        int retried = 0;
+        int recovered = 0;
 
         for (CaseResult result : results) {
             QaAnswer answer = result.answer();
+            if (answer.status() == QaAnswer.Status.FAILED) {
+                failed++;
+            }
             totalCitations += result.citationTotal();
             correctCitations += result.citationCorrect();
             unknown += answer.unknownLabels().size();
@@ -257,6 +312,12 @@ public final class AnswerEval {
             millis += answer.totalMillis();
             if (answer.verdict() != null) {
                 selfCheckTokens += answer.verdict().checkTokens();
+                EvidenceEvaluator.CheckStats stats = answer.verdict().checkStats();
+                if (stats.attempts() > 0) checked++;
+                if (stats.invalidOutputs() > 0) invalidOutput++;
+                if (stats.invalidIndexOutputs() > 0) invalidIndex++;
+                if (stats.attempts() > 1) retried++;
+                if (answer.verdict().checkRetrySucceeded()) recovered++;
                 if (answer.verdict().unavailable()) {
                     // 自检没跑成 = 我们并不知道这些句子有没有支撑。
                     // 记成"全部通过"会让支持率从 0.96 涨到 1.00,而且从输出上看不出来 ——
@@ -288,7 +349,8 @@ public final class AnswerEval {
                 ratio(kept, judged), kept, judged,
                 ratio(correctRefusals, outOfScope), correctRefusals, outOfScope,
                 ratio(falseRefusals, inScope), falseRefusals, inScope,
-                unknown, tokens, millis, degraded, unavailable, selfCheckTokens);
+                unknown, tokens, millis, degraded, unavailable, selfCheckTokens, failed,
+                checked, invalidOutput, invalidIndex, retried, recovered);
     }
 
     private static double ratio(int numerator, int denominator) {

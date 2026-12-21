@@ -2,7 +2,6 @@ package com.ragkb.metrics;
 
 import com.ragkb.metrics.mapper.QaRecordMapper;
 import com.ragkb.qa.QaAnswer;
-import com.ragkb.qa.QaResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
@@ -42,7 +41,12 @@ public class QaRecordService {
      * @param answer   编排层的完整结果,含生成与自检两侧的 token
      */
     public void recordAsync(String question, QaAnswer answer, long tenantId) {
+        recordAsync(question, answer, tenantId, null);
+    }
+
+    public void recordAsync(String question, QaAnswer answer, long tenantId, Boolean streamDisconnected) {
         QaRecordEntity entity = toEntity(question, answer, tenantId);
+        entity.setStreamDisconnected(streamDisconnected);
         try {
             executor.submit(() -> {
                 try {
@@ -66,6 +70,11 @@ public class QaRecordService {
         entity.setCompletionTokens(answer.completionTokens());
         entity.setCheckPromptTokens(answer.checkPromptTokens());
         entity.setCheckCompletionTokens(answer.checkCompletionTokens());
+        var stats = answer.verdict() == null
+                ? com.ragkb.generation.EvidenceEvaluator.CheckStats.NONE : answer.verdict().checkStats();
+        entity.setCheckAttempts(stats.attempts());
+        entity.setCheckInvalidOutputs(stats.invalidOutputs());
+        entity.setCheckInvalidIndexOutputs(stats.invalidIndexOutputs());
         entity.setRetrievalMs((int) Math.min(Integer.MAX_VALUE, answer.retrievalMillis()));
         entity.setAnswerMs((int) Math.min(Integer.MAX_VALUE, answer.answerMillis()));
         entity.setCitationCount(answer.citations().size());

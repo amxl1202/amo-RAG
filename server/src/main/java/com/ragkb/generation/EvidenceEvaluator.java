@@ -2,11 +2,12 @@ package com.ragkb.generation;
 
 import com.ragkb.retrieval.QueryTerms;
 import com.ragkb.vector.ScoredChunk;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
-import java.util.Optional;
 import java.util.TreeSet;
 
 /**
@@ -41,6 +42,11 @@ import java.util.TreeSet;
  * 当前值见 {@link Thresholds#calibrated()} 的注释。
  */
 public class EvidenceEvaluator {
+
+    private static final JsonMapper JSON = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
 
     /** 材料自相矛盾时的固定答复:说清"为什么不能答",而不是含糊地说"材料不足"。 */
     public static final String CONTRADICTORY = "材料中对这个问题存在互相矛盾的说法,无法给出唯一答案。";
@@ -145,7 +151,7 @@ public class EvidenceEvaluator {
          * 正确做法是把冲突摆出来并拒绝给唯一结论。
          */
         CONTRADICTORY_EVIDENCE,
-        /** 自检本身失败,无法判断 —— 这时不拒答,见 {@link Verdict#unavailable()}。 */
+        /** 自检本身失败,无法验证答案;问答层将其记为服务故障。 */
         CHECK_UNAVAILABLE
     }
 
@@ -160,6 +166,11 @@ public class EvidenceEvaluator {
     public record Gate(boolean refuse, Reason reason, double vectorTop1, double keywordCoverage) {
     }
 
+    /** 记录逻辑自检次数与输出错误;传输层重试仍由模型客户端负责。 */
+    public record CheckStats(int attempts, int invalidOutputs, int invalidIndexOutputs) {
+        public static final CheckStats NONE = new CheckStats(0, 0, 0);
+    }
+
     /**
      * 阶段二的结论。
      *
@@ -168,13 +179,13 @@ public class EvidenceEvaluator {
      * @param text        可以展示的答案文本;拒答时是拒答固定串
      * @param dropped     被剔除的句子数
      * @param kept        保留的句子数
-     * @param unavailable 自检调用失败。此时保留原答案、不拒答 ——
-     *                    自检是"更严格"的附加检查,它坏了不该让系统开始乱拒答
+     * @param unavailable 自检调用失败。此时没有可发布的定稿,也不能计为业务拒答
      * @param keptLabels  留下来的句子携带的编号。<b>调用方必须用它过滤引用列表</b>:
      *                    展示文本是被删剩的句子,而引用列表若来自原答案,就会出现
      *                    "面板里挂着一个正文中已经找不到的编号"
-     * @param checkPromptTokens     自检调用的输入 token(调用失败时为 0)
+     * @param checkPromptTokens     所有收到用量的自检调用的输入 token
      * @param checkCompletionTokens 自检调用的输出 token
+     * @param retryable 自检故障是否适合重新尝试
      */
     public record Verdict(
             boolean refuse,
@@ -185,7 +196,9 @@ public class EvidenceEvaluator {
             boolean unavailable,
             java.util.Set<String> keptLabels,
             int checkPromptTokens,
-            int checkCompletionTokens) {
+            int checkCompletionTokens,
+            boolean retryable,
+            CheckStats checkStats) {
 
         public Verdict {
             keptLabels = java.util.Set.copyOf(keptLabels);
@@ -194,6 +207,10 @@ public class EvidenceEvaluator {
         /** 自检的 token 总量:成本口径要含这一次调用,否则报告里的用量会少算近一半。 */
         public int checkTokens() {
             return checkPromptTokens + checkCompletionTokens;
+        }
+
+        public boolean checkRetrySucceeded() {
+            return checkStats.attempts() > 1 && !unavailable;
         }
 
         /** 这一题是否该计入"自检通过率":自检没跑成、或整题被拒,都不该进分母。 */
@@ -261,44 +278,71 @@ public class EvidenceEvaluator {
         }
         if (answer.sentences().isEmpty()) {
             return new Verdict(true, Reason.MODEL_INSUFFICIENT, PromptBuilder.INSUFFICIENT,
-                    0, 0, false, java.util.Set.of(), 0, 0);
+                    0, 0, false, java.util.Set.of(), 0, 0, false, CheckStats.NONE);
         }
         if (AnswerGenerator.looksLikeRefusal(answer.raw())) {
             return new Verdict(true, Reason.MODEL_INSUFFICIENT, PromptBuilder.INSUFFICIENT,
-                    0, 0, false, java.util.Set.of(), 0, 0);
+                    0, 0, false, java.util.Set.of(), 0, 0, false, CheckStats.NONE);
         }
 
         List<ParsedSentence> judgeable = answer.sentences().stream().filter(s -> !s.blank()).toList();
-        TreeSet<Integer> unsupported;
-        boolean contradictory;
-        ChatResponse response;
-        try {
-            response = askUnsupported(prompt, judgeable, checker);
-            unsupported = parseUnsupported(response.content(), judgeable.size());
-            contradictory = parseContradiction(response.content());
-        } catch (ChatException e) {
-            // 自检坏了不能变成"系统开始拒答":保留原答案,把 unavailable 标出来。
-            // keptLabels 给全集:整段答案都还在,引用列表也就不该缩水
-            return new Verdict(false, Reason.CHECK_UNAVAILABLE, answer.sanitized(),
-                    0, judgeable.size(), true, labelsOf(judgeable), 0, 0);
+        if (judgeable.stream().noneMatch(ParsedSentence::cited)) {
+            return new Verdict(true, Reason.UNSUPPORTED, PromptBuilder.INSUFFICIENT,
+                    judgeable.size(), 0, false, java.util.Set.of(), 0, 0, false, CheckStats.NONE);
+        }
+        CheckResult check = null;
+        ChatException failure = null;
+        int attempts = 0;
+        int invalidOutputs = 0;
+        int invalidIndexOutputs = 0;
+        int promptTokens = 0;
+        int completionTokens = 0;
+        String correction = "";
+        // 一次格式恢复预算。完整重判相同材料与句子,避免凭上一份不完整 JSON 猜测结论。
+        while (attempts < 2) {
+            attempts++;
+            try {
+                ChatResponse response = askUnsupported(prompt, judgeable, checker, correction);
+                promptTokens += response.promptTokens();
+                completionTokens += response.completionTokens();
+                check = parseCheck(response.content(), judgeable.size());
+                break;
+            } catch (CheckFormatException e) {
+                failure = e;
+                invalidOutputs++;
+                if (e.invalidIndex) {
+                    invalidIndexOutputs++;
+                }
+                correction = e.getMessage();
+            } catch (ChatException e) {
+                // complete 已按传输层策略重试,再套一层会放大超时与成本。
+                failure = e;
+                break;
+            }
+        }
+        CheckStats stats = new CheckStats(attempts, invalidOutputs, invalidIndexOutputs);
+        if (check == null) {
+            return new Verdict(false, Reason.CHECK_UNAVAILABLE, "",
+                    0, 0, true, java.util.Set.of(),
+                    promptTokens, completionTokens, failure.retryable(), stats);
         }
 
-        if (contradictory) {
+        if (check.conflict()) {
             // 冲突优先于"删掉几句继续答":删句只能解决"没支撑",解决不了"两种说法打架"
             return new Verdict(true, Reason.CONTRADICTORY_EVIDENCE, CONTRADICTORY,
                     judgeable.size(), 0, false, java.util.Set.of(),
-                    response.promptTokens(), response.completionTokens());
+                    promptTokens, completionTokens, false, stats);
         }
 
         List<ParsedSentence> kept = new ArrayList<>();
         for (int i = 0; i < judgeable.size(); i++) {
-            if (!unsupported.contains(i + 1)) {
+            if (judgeable.get(i).cited() && !check.unsupported().contains(i + 1)) {
                 kept.add(judgeable.get(i));
             }
         }
         if (kept.isEmpty()) {
             return new Verdict(true, Reason.UNSUPPORTED, PromptBuilder.INSUFFICIENT,
-                    judgeable.size(), 0, false, java.util.Set.of(), response.promptTokens(), response.completionTokens());
+                    judgeable.size(), 0, false, java.util.Set.of(), promptTokens, completionTokens, false, stats);
         }
         StringBuilder text = new StringBuilder();
         for (ParsedSentence sentence : kept) {
@@ -307,7 +351,7 @@ public class EvidenceEvaluator {
         }
         return new Verdict(false, Reason.NONE, text.toString().strip(),
                 judgeable.size() - kept.size(), kept.size(), false,
-                labelsOf(kept), response.promptTokens(), response.completionTokens());
+                labelsOf(kept), promptTokens, completionTokens, false, stats);
     }
 
     /**
@@ -320,78 +364,94 @@ public class EvidenceEvaluator {
      *
      * @throws ChatException 调用失败或返回不可解析 —— 由调用方决定降级方式
      */
-    private ChatResponse askUnsupported(Prompt prompt, List<ParsedSentence> sentences, ChatModel checker) {
+    private ChatResponse askUnsupported(Prompt prompt, List<ParsedSentence> sentences, ChatModel checker,
+                                        String correction) {
         StringBuilder numbered = new StringBuilder();
         for (int i = 0; i < sentences.size(); i++) {
-            numbered.append(i + 1).append(". ").append(sentences.get(i).plain().strip()).append('\n');
+            ParsedSentence sentence = sentences.get(i);
+            numbered.append(i + 1).append(". ")
+                    .append(sentence.plain().strip().replaceFirst("^\\d{1,3}\\.\\s+", "")).append('\n')
+                    .append("   声明的来源: ").append(labelsOf(List.of(sentence))).append('\n');
         }
         String systemPrompt = """
                 你是严格的审稿人。你做两件事:
-                1) 判断给定句子能否由「材料」直接支撑。判断标准:句子的内容必须能在材料里找到对应表述;
-                   需要额外常识、推测、概括才能成立的,视为没有支撑。
-                2) 判断「材料内部」是否存在互相矛盾的说法 —— 不同段落对同一件事给出相反结论,
+                1) 判断给定句子能否由其「声明的来源」对应的材料直接支撑。优先阅读该句所声明编号的原文,这些材料集中排列在前。编号只用于定位材料,编号本身不是证据。
+                   必须由这些来源提供该句全部事实。允许不改变事实的同义转述、简洁归纳、列表或表格中的对应值以及问答句式转换。
+                   例如材料明确列出 PDF / DOCX 时,“支持 PDF 和 DOCX”有依据。材料只提到其中一种时,包含另一种的陈述没有依据。
+                   缺少来源、仅由其他材料支持、需要额外知识或推测才能成立的句子均列入 unsupported。
+                2) 判断与当前问题相关的材料是否存在互相矛盾的说法 —— 不同段落对同一件事给出相反结论,
                    或给出两个无法同时成立的数值。仅当材料与材料之间冲突时才算;句子与材料冲突属于第 1 项。
                 只输出 JSON,不要输出任何解释、前后缀或代码块标记。
                 格式:{"unsupported":[2,5],"conflict":false}
+                unsupported 只能填待判定句子的实际序号;conflict 必须为 JSON 布尔值。
                 全部都有支撑且材料无冲突时输出 {"unsupported":[],"conflict":false}。
                 """;
-        String userPrompt = "材料:\n" + prompt.material()
+        String userPrompt = "材料:\n" + checkMaterials(prompt, sentences)
+                + "\n\n原问题:\n" + prompt.question()
                 + "\n\n待判定句子:\n" + numbered
                 + "请输出没有材料支撑的句子序号,以及材料是否自相矛盾。";
+        if (!correction.isEmpty()) {
+            userPrompt += "\n上一轮校验结果无效（" + correction + "）。请重新审查全部材料和 "
+                    + sentences.size() + " 个句子,仅输出一个包含 unsupported 与 conflict 的有效 JSON 对象。";
+        }
 
         return checker.complete(systemPrompt, userPrompt);
     }
 
-    /**
-     * 从模型输出里抽出 unsupported 数组。
-     *
-     * 容忍代码块围栏与前后废话 —— 只取第一个 '{' 到最后一个 '}'。
-     * 越界序号直接丢弃:模型有时会数到不存在的句子,照着删会把真答案删掉。
-     */
-    private static TreeSet<Integer> parseUnsupported(String content, int sentenceCount) {
+    /** 将答案实际引用的材料放在前面,其余材料仍用于矛盾检测。每份切片只拼一次。 */
+    private static String checkMaterials(Prompt prompt, List<ParsedSentence> sentences) {
+        var declared = labelsOf(sentences);
+        StringBuilder cited = new StringBuilder("已声明来源的原文（依据校验）:\n");
+        StringBuilder remaining = new StringBuilder("其他检索材料（问题相关的矛盾校验）:\n");
+        for (Citation citation : prompt.citations()) {
+            StringBuilder section = declared.contains(citation.label()) ? cited : remaining;
+            section.append(PromptBuilder.renderBlock(citation)).append("\n\n");
+        }
+        return cited.toString() + remaining;
+    }
+
+    private record CheckResult(TreeSet<Integer> unsupported, boolean conflict) {
+    }
+
+    private static final class CheckFormatException extends ChatException {
+        private final boolean invalidIndex;
+
+        CheckFormatException(String message, boolean invalidIndex) {
+            super(message, true);
+            this.invalidIndex = invalidIndex;
+        }
+    }
+
+    /** 容忍 Markdown 围栏,但要求完整且类型正确的自检结果。 */
+    private static CheckResult parseCheck(String content, int sentenceCount) {
         TreeSet<Integer> result = new TreeSet<>();
         if (content == null || content.isBlank()) {
-            throw new ChatException("自检返回空内容", false);
+            throw new CheckFormatException("自检返回空内容", false);
         }
         int start = content.indexOf('{');
         int end = content.lastIndexOf('}');
         if (start < 0 || end <= start) {
-            throw new ChatException("自检输出不是 JSON: " + content, false);
+            throw new CheckFormatException("自检输出不是 JSON", false);
         }
-        String json = content.substring(start, end + 1);
-        Optional<int[]> indexes = extractArray(json);
-        if (indexes.isEmpty()) {
-            throw new ChatException("自检输出缺少 unsupported 字段: " + json, false);
+        JsonNode json;
+        try {
+            json = JSON.readTree(content.substring(start, end + 1));
+        } catch (RuntimeException e) {
+            throw new CheckFormatException("自检输出不是有效 JSON", false);
         }
-        for (int index : indexes.get()) {
-            if (index >= 1 && index <= sentenceCount) {
-                result.add(index);
+        JsonNode indexes = json.get("unsupported");
+        JsonNode conflict = json.get("conflict");
+        if (indexes == null || !indexes.isArray() || conflict == null || !conflict.isBoolean()) {
+            throw new CheckFormatException("自检输出缺少有效的 unsupported 或 conflict 字段", false);
+        }
+        for (JsonNode index : indexes) {
+            if (!index.isIntegralNumber() || !index.canConvertToInt()
+                    || index.intValue() < 1 || index.intValue() > sentenceCount) {
+                throw new CheckFormatException("自检输出包含无效的句子序号", true);
             }
+            result.add(index.intValue());
         }
-        return result;
-    }
-
-    /**
-     * 从自检输出里读 conflict 字段。
-     *
-     * <p>缺失一律当 false:老版本的提示词不会输出这个字段,而"读不到就当有冲突"
-     * 会让所有答案被拒 —— 降级方向必须是"按原来的行为走"。
-     */
-    static boolean parseContradiction(String content) {
-        if (content == null) {
-            return false;
-        }
-        String lower = content.toLowerCase(Locale.ROOT);
-        int key = lower.indexOf("conflict");
-        if (key < 0) {
-            return false;
-        }
-        int colon = lower.indexOf(':', key);
-        if (colon < 0) {
-            return false;
-        }
-        String tail = lower.substring(colon + 1, Math.min(lower.length(), colon + 20)).trim();
-        return tail.startsWith("true");
+        return new CheckResult(result, conflict.booleanValue());
     }
 
     /** 汇总一批句子里出现过的编号(去重)。 */
@@ -405,38 +465,4 @@ public class EvidenceEvaluator {
         return labels;
     }
 
-    /** 只解析一个整数数组,不引入完整 JSON 依赖的取舍:结构固定,解析器越小越难出错。 */
-    private static Optional<int[]> extractArray(String json) {
-        int key = json.toLowerCase(Locale.ROOT).indexOf("unsupported");
-        if (key < 0) {
-            return Optional.empty();
-        }
-        int open = json.indexOf('[', key);
-        int close = json.indexOf(']', open + 1);
-        if (open < 0 || close < 0) {
-            return Optional.empty();
-        }
-        String body = json.substring(open + 1, close).trim();
-        if (body.isEmpty()) {
-            return Optional.of(new int[0]);
-        }
-        List<Integer> values = new ArrayList<>();
-        for (String part : body.split(",")) {
-            String trimmed = part.trim();
-            if (trimmed.isEmpty()) {
-                continue;
-            }
-            try {
-                values.add(Integer.parseInt(trimmed));
-            } catch (NumberFormatException e) {
-                // 出现非数字说明不是我们要求的格式,按"无法解析"处理,不猜
-                return Optional.empty();
-            }
-        }
-        int[] array = new int[values.size()];
-        for (int i = 0; i < values.size(); i++) {
-            array[i] = values.get(i);
-        }
-        return Optional.of(array);
-    }
 }

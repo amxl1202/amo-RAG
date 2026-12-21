@@ -48,7 +48,17 @@ public record MetricsSummary(
         long totalTokens,
         double avgCitations,
         double estimatedCostYuan,
-        double avgCostPerQuestionYuan) {
+        double avgCostPerQuestionYuan,
+        long checkedQuestions,
+        long checkFailedQuestions,
+        long checkRetriedQuestions,
+        long checkRecoveredQuestions,
+        long checkInvalidOutputQuestions,
+        long checkInvalidIndexQuestions,
+        double checkFailureRate,
+        double checkRetrySuccessRate,
+        long disconnectedStreamQuestions,
+        long disconnectedStreamTokens) {
 
     /**
      * 把数据库的原始聚合值换算成对外口径。
@@ -66,6 +76,10 @@ public record MetricsSummary(
         long generationCompletion = value(row.getGenerationCompletionTokens());
         long checkPrompt = value(row.getCheckPromptTokens());
         long checkCompletion = value(row.getCheckCompletionTokens());
+        long checked = value(row.getCheckedQuestions());
+        long checkFailed = value(row.getCheckFailedQuestions());
+        long checkRetried = value(row.getCheckRetriedQuestions());
+        long checkRecovered = value(row.getCheckRecoveredQuestions());
 
         long totalTokens = generationPrompt + generationCompletion + checkPrompt + checkCompletion;
         double cost = (generationPrompt + checkPrompt) / 1000.0 * prices.getInputPricePer1k()
@@ -84,7 +98,11 @@ public record MetricsSummary(
                 totalTokens,
                 round(row.getAvgCitations()),
                 round(cost),
-                total == 0 ? 0 : round(cost / total));
+                total == 0 ? 0 : round(cost / total),
+                checked, checkFailed, checkRetried, checkRecovered,
+                value(row.getCheckInvalidOutputQuestions()), value(row.getCheckInvalidIndexQuestions()),
+                ratio(checkFailed, checked), ratio(checkRecovered, checkRetried),
+                value(row.getDisconnectedStreamQuestions()), value(row.getDisconnectedStreamTokens()));
     }
 
     private static long value(Long raw) {

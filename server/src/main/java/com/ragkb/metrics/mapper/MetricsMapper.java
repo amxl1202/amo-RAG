@@ -37,6 +37,15 @@ public interface MetricsMapper {
                    coalesce(sum(completion_tokens), 0)                            AS generation_completion_tokens,
                    coalesce(sum(check_prompt_tokens), 0)                          AS check_prompt_tokens,
                    coalesce(sum(check_completion_tokens), 0)                      AS check_completion_tokens,
+                   count(*) FILTER (WHERE check_attempts > 0)                     AS checked_questions,
+                   count(*) FILTER (WHERE check_attempts > 0 AND reason = 'CHECK_UNAVAILABLE') AS check_failed_questions,
+                   count(*) FILTER (WHERE check_attempts > 1)                     AS check_retried_questions,
+                   count(*) FILTER (WHERE check_attempts > 1 AND status <> 'FAILED') AS check_recovered_questions,
+                   count(*) FILTER (WHERE check_invalid_outputs > 0)              AS check_invalid_output_questions,
+                   count(*) FILTER (WHERE check_invalid_index_outputs > 0)        AS check_invalid_index_questions,
+                   count(*) FILTER (WHERE stream_disconnected)                   AS disconnected_stream_questions,
+                   coalesce(sum(prompt_tokens::bigint + completion_tokens + check_prompt_tokens + check_completion_tokens)
+                       FILTER (WHERE stream_disconnected), 0)                   AS disconnected_stream_tokens,
                    coalesce(avg(citation_count), 0)                               AS avg_citations
               FROM qa_records
              WHERE tenant_id = #{tenantId}

@@ -44,12 +44,12 @@ const refusalVerdict = computed(() => {
   if (refusalRatePct.value === null) return null
   const diff = refusalRatePct.value - BASELINE_REFUSAL_RATE * 100
   if (diff > 5) {
-    return { tone: 'warn', text: '线上明显高于基线，通常说明用户问的问题超出语料范围——检查文档覆盖面，或引导用户换更贴近材料的问题。' }
+    return { tone: 'warn', text: '线上拒答率高于历史用例比例。结合实际问题、自检失败率和语料覆盖情况检查原因。' }
   }
   if (diff < -5) {
     return { tone: 'ok', text: '低于评估基线。若样本量还少，这个数字未必稳定；问题偏简单时也会偏低。' }
   }
-  return { tone: 'ok', text: '与评估基线接近，门控行为符合预期。' }
+  return { tone: 'ok', text: '与历史用例比例接近。线上和离线的题目分布可能不同，仍需结合评估结果判断。' }
 })
 
 const topCards = computed(() => {
@@ -77,12 +77,21 @@ const detailRows = computed(() => {
       { k: '检索 P50 / P95', v: `${ms(s.p50RetrievalMs)} / ${ms(s.p95RetrievalMs)}` },
       { k: '回答 P50 / P95（含自检）', v: `${ms(s.p50AnswerMs)} / ${ms(s.p95AnswerMs)}` },
     ] },
+    { group: '自检质量与恢复', rows: [
+      { k: '执行自检题数', v: num(s.checkedQuestions) },
+      { k: '自检最终失败率', v: s.checkedQuestions ? pct(s.checkFailureRate) : '-' },
+      { k: '输出格式异常 / 其中序号异常题数', v: `${num(s.checkInvalidOutputQuestions)} / ${num(s.checkInvalidIndexQuestions)}` },
+      { k: '重试恢复 / 重试题数', v: `${num(s.checkRecoveredQuestions)} / ${num(s.checkRetriedQuestions)}` },
+      { k: '自检重试成功率', v: s.checkRetriedQuestions ? pct(s.checkRetrySuccessRate) : '-' },
+    ] },
     { group: 'Token 与成本', rows: [
       { k: '生成提示 token（累计）', v: num(s.generationPromptTokens) },
       { k: '自检提示 token（累计）', v: num(s.checkPromptTokens) },
       { k: '总 token', v: num(s.totalTokens) },
       { k: '平均引用条数', v: s.avgCitations === null || s.avgCitations === undefined ? '-' : s.avgCitations.toFixed(1) },
       { k: '估算总成本', v: yuan(s.estimatedCostYuan) },
+      { k: '断线问答数', v: num(s.disconnectedStreamQuestions) },
+      { k: '断线问答总 token（含断线前）', v: num(s.disconnectedStreamTokens) },
     ] },
   ]
 })
