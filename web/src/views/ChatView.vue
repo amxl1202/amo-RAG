@@ -41,6 +41,7 @@ const REASON_TEXT = {
   MODEL_INSUFFICIENT: '生成模型对答案信心不足',
   UNSUPPORTED: '问题超出了材料的支持范围',
   CHANNELS_DOWN: '检索通道暂不可用',
+  CONTRADICTORY_EVIDENCE: '材料中存在互相矛盾的说法',
 }
 
 /**
