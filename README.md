@@ -174,7 +174,7 @@ server/src/main/java/com/ragkb/
 ├─ metrics/       每题成本与延迟落库 + 聚合接口
 └─ eval/          检索对比、全链路评估、阈值校准工具
 
-web/src/          Vue 3 SPA（上传 / 提问 / 引用高亮 / 文档状态）
+web/src/          Vue 3 SPA（问答与引用核查 / 文档管理 / 运行指标）
 docs/             评估基线、交接文档、7 批代码审核记录、前端改进清单
 ```
 
@@ -196,4 +196,5 @@ docs/             评估基线、交接文档、7 批代码审核记录、前端
 | [`docs/eval-baseline.md`](docs/eval-baseline.md) | 两层指标、阈值校准过程、被否掉的方案 |
 | [`docs/feature-roadmap.md`](docs/feature-roadmap.md) | 与同类开源项目的差距、哪些做了、哪些明确不做 |
 | [`docs/review-2026-10-21.md`](docs/review-2026-10-21.md) · [`review-2026-10-25.md`](docs/review-2026-10-25.md) | 7 批代码审核与逐条处置（含一个 P0 的完整复盘） |
-| [`docs/frontend-improvements.md`](docs/frontend-improvements.md) | 前端待改进项（只写方案） |
+| [`docs/handoff-frontend.md`](docs/handoff-frontend.md) | 当前前端结构、交互契约、组件引入与回归验收 |
+| [`docs/frontend-improvements.md`](docs/frontend-improvements.md) | 前端改进实施状态及后续待办 |

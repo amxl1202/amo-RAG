@@ -1,305 +1,275 @@
-# 前端重设计交接文档
+# 前端维护与交接
 
-> 读者：新窗口里接手"重做前端界面"的人（或 AI）。
-> 前提：**后端不动**。你要做的是 `web/` 的界面、交互、组件与状态管理，不是改接口。
-> 最后更新：2026-10-22　后端最新提交 `0f91af9`　测试 203 个全过
+> 读者为维护 amo-RAG 前端的开发者。本文以当前工作区的 web/ 实现为准，其中的接口细则由 [API 契约](api.md) 维护，历史审核记录保留当时的上下文。
 
----
+## 1. 启动与验证
 
-## 0. 你将接手什么
-
-一个已经跑通全链路的 RAG 问答系统：上传文档 → 解析切片 → 向量化 → 双通道检索 → RRF 融合 →
-门控 → 生成 → 逐句引用 → 自检 → 拒答。前端目前能完整走完这条链路，但**界面是"能用"级别**，
-不是"好看"或"好用"级别。
-
-所以这次任务的真实目标是：**在不改后端语义的前提下，把界面重做一遍**。
-难点不在写页面，而在两件事：
-
-1. 有几条行为是踩过坑才写成那样的（第 5 节），重写时容易顺手丢掉；
-2. 有几个"界面看起来不对"的地方，其实是后端已知缺陷（第 8 节），改前端解决不了。
-
----
-
-## 1. 先把它跑起来
+在项目根目录依次启动数据库、后端和前端（后两项使用独立终端）：
 
 ```bash
-cd /d/rag-project
-
-# 1) 数据库（需要 Docker Desktop 已在运行；本机安全策略不允许 Agent 拉起它）
 ./scripts/dev-db.sh
-
-# 2) 后端（另一终端）
 ./scripts/mvn25.sh -q spring-boot:run "-Dspring-boot.run.arguments=--server.port=8080"
-
-# 3) 前端（再一个终端）
-cd web && npm install && npm run dev     # http://localhost:5173
+cd web && npm ci && npm run dev
 ```
 
-- 演示账号：`demo` / `demo12345`（登录页也能直接注册）
-- 冒烟脚本：`scripts/demo-smoke.sh` —— 认证 / 默认拒绝 / 检索 / 引用 / 拒答五条路径一次跑完
-- 现有界面截图：`docs/screenshots/`（重设计前建议看一眼，知道现在长什么样）
-- 库里已有 5 份文档、42 个切片、42 条向量，**不需要重新上传就能提问**
+Vite 使用 5173 端口，将 /api 代理给 localhost:8080。生产环境同样需要由反向代理将静态资源和 API 放在同一域名下。
 
-### 本机三个必踩的坑
+- 新库可以通过登录页注册账号，再上传文档。仓库中的 samples/ 提供演示语料。
+- scripts/demo-smoke.sh 会注册或登录 demo 账号、检查真实问答链路，需要可用的数据库和配置好的模型服务，涉及模型调用费用。
+- docs/screenshots/ 是早期三页版本的历史截图。当前界面以本地构建结果为准。
 
-| 现象 | 原因 | 处理 |
-|---|---|---|
-| `npm run dev` 报 `Cannot read file "package.json": winapi error #5` | 本机安全策略拒绝"项目目录内的下载二进制"读文件（`esbuild.exe` 在 `D:\rag-project\web\node_modules` 下读不了任何文件） | `node_modules` 物理放 `C:\Users\25161\AppData\Local\rag-web\node_modules`，在 `web\` 下建 **junction** 指回去。目录名必须仍叫 `node_modules` |
-| `curl http://localhost:8080/health` 返回 502 | 环境代理把 localhost 也代理了 | 加 `--noproxy '*'` 或设 `NO_PROXY` |
-| Vite 随上一轮结束消失 | 后台任务在轮次结束时被回收 | 在自己的终端里起，别用托管后台任务 |
+本机曾遇到的环境问题（Windows）：
 
----
+| 现象 | 处理 |
+|---|---|
+| esbuild.exe 读项目文件时出现 winapi error #5 | 已知是本机对下载二进制的访问限制，可将 node_modules 放在允许的目录中并创建指向它的 junction，具体参见 [主交接文档](handoff.md)。 |
+| localhost 请求返回代理的 502 | 确保代理绕过 localhost 与 127.0.0.1，例如 curl --noproxy '*'。 |
+| 开发服务随托管任务结束消失 | 在自己的终端启动开发服务。 |
 
-## 2. 现有前端结构（1158 行）
+## 2. 当前前端结构
 
-```
+```text
 web/
-├─ index.html                12   挂载点 + 标题
-├─ vite.config.js            23   端口 5173 + /api 代理到 8080
-├─ package.json                     vue 3.5 / vite 6 / element-plus 2.9 / vue-router 4 / marked 15 / dompurify 3
-└─ src/
-   ├─ main.js                21   装配 Element Plus、router、全局 401 回调
-   ├─ router.js              38   hash 路由 + 未登录守卫
-   ├─ api.js                116   唯一的网络层：带令牌、拆 ApiResponse、401 清会话
-   ├─ App.vue                36   顶栏（品牌 + 导航 + 用户名 + 退出）
-   ├─ styles.css            183   全局基调：色板、答案区、引用样式
-   └─ views/
-      ├─ LoginView.vue      133   登录/注册切换（el-segmented）
-      ├─ DocumentsView.vue  206   拖拽上传 + 表格（重新切片 / 向量化）
-      └─ ChatView.vue       390   问答主界面 + 引用抽屉
+├─ index.html                   挂载点
+├─ vite.config.js               API 代理、Markdown 独立 chunk
+├─ package.json                 Vue 3.5 / Vite 6 / Element Plus / vue-router / marked / dompurify
+├─ src/
+│  ├─ main.js                   Vue、router、全局会话失效回调、消息组件样式
+│  ├─ router.js                 hash 路由、五个懒加载视图、未登录守卫
+│  ├─ api.js                    鉴权、会话、ApiResponse、SSE 帧解析及续传
+│  ├─ App.vue                   工作台导航、退出、问答视图 KeepAlive
+│  ├─ styles.css                全局色板、字体、按钮、状态和辅助样式
+│  └─ views/
+│     ├─ HomeView.vue           公开首页、示例问答及证据展示
+│     ├─ LoginView.vue          原生登录/注册表单及校验
+│     ├─ ChatView.vue           流式问答、失败重试、复制、引用证据面板
+│     ├─ DocumentsView.vue      文件上传、分页/筛选、自动轮询、文档操作
+│     └─ MetricsView.vue        结果分布、延迟、自检质量、Token 与成本
+├─ test/                       Node 原生测试（认证、SSE）
+└─ e2e/stream-resume.mjs         真实 HTTP + 浏览器的 SSE 续传回归
 ```
 
-**状态管理**：没有 Pinia，也没有 TS。全局状态只有"令牌 + 用户名"（在 `localStorage`），
-其余都是各页面的局部状态。重设计时想上 Pinia/TS 完全可以，但要先决定令牌放哪（见 5.5）。
+状态管理使用 Vue 的 ref、reactive 与 computed。令牌、当前用户以及主动退出标记保存在 localStorage，当前用户另有响应式 ref。问答记录使用页面内的 turns，KeepAlive 让记录在工作台内部路由切换时保留。刷新页面或离开工作台会清空该记录，当前没有持久化的聊天历史。
 
-**样式**：自研 CSS（色板在 `styles.css` 的 `:root`）+ Element Plus 默认组件。
-没有深色模式，没有响应式断点（1440 宽下设计，窄屏会挤）。
+### 2.1 组件与样式如何引入
 
----
+页面使用原生 HTML 表单、按钮、下拉框、表格以及自主维护的 CSS。全局样式使用 styles.css 中的 CSS 变量，组件样式主要为 scoped CSS，桌面和移动端均有明确的布局断点。
 
-## 3. 后端契约（硬约束，别改）
+main.js 只引入 Element Plus 的 message、message-box 样式，消息服务从相应的组件模块导入。应用没有执行 app.use(ElementPlus)，也没有配置组件自动注册插件。
 
-所有响应统一包一层：`{ "code": 0, "message": "ok", "data": ... }`，
-`code !== 0` 即业务错误（与 HTTP 状态码对齐）。
+新增 Element Plus 组件时，在实际使用它的 Vue 文件中同时导入组件和样式。例如需要对话框时：
 
-| 方法 | 路径 | 请求 | 返回 `data` |
-|---|---|---|---|
-| POST | `/api/auth/register` | `{username, password}` | `AuthResponse` |
-| POST | `/api/auth/login` | `{username, password}` | `AuthResponse` |
-| GET | `/api/documents` | — | `DocumentView[]` |
-| POST | `/api/documents` | multipart，字段名 **`file`** | `DocumentView` |
-| GET | `/api/documents/{id}` | — | `DocumentView` |
-| POST | `/api/documents/{id}/ingest` | — | `{documentId, chunkCount, status}` |
-| POST | `/api/documents/{id}/vectorize` | — | `{documentId, chunkCount, totalTokens}` |
-| POST | `/api/qa` | `{question}`（≤500 字） | `QaResponse` |
-| GET | `/health` | — | 无需令牌（但**恒返回 UP**，别拿它判断数据库死活） |
+```vue
+<script setup>
+import { ref } from 'vue'
+import { ElDialog } from 'element-plus/es/components/dialog/index.mjs'
+import 'element-plus/es/components/dialog/style/css'
 
-除 `/api/auth/login`、`/api/auth/register`、`/health`、`/error` 外，**全部需要**
-`Authorization: Bearer <token>`。没带或失效一律 `401`，响应体同形：`{"code":401,"message":"未登录或登录已失效","data":null}`。
+const visible = ref(false)
+</script>
 
-### 3.1 `AuthResponse`
-
-```json
-{ "token": "eyJ...", "tokenType": "Bearer", "expiresInSeconds": 7200,
-  "username": "demo", "role": "USER" }
+<template>
+  <button type="button" @click="visible = true">查看详情</button>
+  <ElDialog v-model="visible" title="详情" />
+</template>
 ```
 
-### 3.2 `DocumentView`
-
-```json
-{ "id": 5, "originalName": "whitelist-check.markdown",
-  "sha256": "5ed586fb…", "fileSize": 127, "status": "CHUNKED",
-  "createdAt": "2026-10-19T10:35:12.022502" }
-```
-
-`status` 目前只会出现 `UPLOADED / PARSING / CHUNKED / FAILED`。
-`READY / EMBEDDING` 已在后端登记但**还没写**（见第 8 节），前端可以先映射好文案，但别指望它出现。
-
-### 3.3 `QaResponse`（真实样本，正文已截断）
-
-```json
-{
-  "question": "HNSW 与 IVFFlat 的核心差别在哪里？",
-  "status": "ANSWERED",
-  "answer": "HNSW 与 IVFFlat 的核心差别在于是否需要训练[ E1][E2]。…",
-  "citations": [
-    { "label": "E1", "chunkId": 54, "documentId": 1,
-      "documentTitle": "rag-notes.pdf",
-      "sectionPath": "RAG 检索链路设计笔记 > 2 向量检索",
-      "pageStart": 1, "pageEnd": 1,
-      "charStart": 479, "charEnd": 700,
-      "content": "在目标大小的百分之十五到二十五之间较为稳妥…" }
-  ],
-  "reason": null,
-  "promptTokens": 1235, "completionTokens": 71,
-  "retrievalMillis": 542, "answerMillis": 2753
-}
-```
-
-字段含义里有五个坑：
-
-1. **`status` 三态**：`ANSWERED`（有依据）/ `REFUSED`（拒答）/ `FAILED`（服务故障，HTTP 503）。
-   **拒答是 200**，不是错误码——它是业务结果，要渲染成"材料中未提及"的样式，不是红色报错。
-2. **`reason` 只在拒答/失败时有值**（`NO_HITS` / `WEAK_EVIDENCE` / `MODEL_INSUFFICIENT` /
-   `UNSUPPORTED` / `CHANNELS_DOWN` 等），正常作答时是 `null`。
-3. **`citations[].content` 是被引用的整段切片正文**，抽屉直接展示它即可，不需要再请求原文。
-   字符区间 `[charStart, charEnd)` 是相对原文的下标，将来做"原文高亮"时用。
-4. **`pageStart` 可能为 `null`**（Markdown/TXT 没有页概念），要显示"无页码"而不是 `null`。
-5. **`answerMillis` 含"生成 + 自检"两次模型调用**，不要标成"生成耗时"（比单次生成大近一倍）。
-   真实耗时 = `retrievalMillis + answerMillis`。
-
-### 3.4 错误码
-
-| 码 | 场景 | 前端该做什么 |
-|---|---|---|
-| 400 | 参数/JSON 格式错、密码超过 72 字节、缺 multipart part | 显示 `message`（后端给的是可读中文） |
-| 401 | 未登录/令牌失效；**也包括登录时账号密码错** | 登录页：显示错误；其它页：清会话跳登录 |
-| 405 | 方法不对 | 属于前端写错了 |
-| 415 | 没带 `Content-Type: application/json` | 同上 |
-| 429 | 登录失败过多（同账号 5 次 / 5 分钟） | 显示"请 N 分钟后再试" |
-| 503 | 模型服务不可用 | 提示稍后再试，不是拒答 |
-
----
-
-## 4. 页面级交互现状
-
-### 登录页
-`el-segmented` 切换登录/注册，两个输入框（用户名 `3~32 位字母数字下划线`、密码 ≥8 位），
-提交后存令牌并跳到 `?redirect=` 或 `/chat`。
-
-### 文档页
-- 拖拽上传（自定义 `http-request` 走统一 API 层），上传成功提示"后台正在解析与切片"
-- 表格列：文件名 / 大小 / 状态标签 / 上传时间 / 操作
-- 每行两个动作：**重新切片**（`POST /ingest`，同步返回片数）、**向量化**（`POST /vectorize`，返回条数与 token）
-- **上传后不会自动向量化**：必须手动点一次。这是有意的（向量化按 token 计费）
-
-### 问答页
-- 空态：三个示例问题（可点击直接提问）
-- 消息列表：用户气泡（插值渲染，不解析 markdown）+ 回答卡片（`v-html` 渲染 markdown）
-- 回答卡片头部：状态标签（有依据 / 已拒答 / 服务异常）+ token/耗时
-- 答案下方"引用"条：每个编号一个 chip，点击打开右侧抽屉
-- 抽屉：编号、文档名、页码、章节、字符区间、切片正文
-- 底部输入框：`Enter` 发送、`Shift+Enter` 换行、500 字上限
-
----
-
-## 5. 重设计时**必须保留**的六个行为
-
-这六条每一条都对应一个真实踩过的坑，丢掉任何一条都会静默出错（界面看起来正常，行为错）。
-
-### 5.1 渲染顺序：先插引用链接 → 再 markdown → 最后 sanitize
+下拉框从同一 select 模块引入两个组件，select 样式已经包含 option 样式：
 
 ```js
-const linked = text.replace(/\[\s*(E\d+)\s*\]/g, '<a class="cite" href="#cite-$1">[$1]</a>')
-return DOMPurify.sanitize(marked.parse(linked))
+import { ElSelect, ElOption } from 'element-plus/es/components/select/index.mjs'
+import 'element-plus/es/components/select/style/css'
 ```
 
-- 反了（先 sanitize 再替换）＝ 自己插进去的 `<a>` 绕过净化，等于白做；
-- 先转义再替换 ＝ 标签被当文本。
+仅在模板中写 el-dialog、el-select 会导致 Vue 运行时无法解析组件，而 Vite 可以正常构建。因此新增组件后的验收必须实际打开浏览器，检查组件显示与交互、控制台无 Failed to resolve component 警告。避免为引入单个组件恢复整包注册或整包 CSS。
 
-### 5.2 编号正则必须容忍括号内空白
+### 2.2 构建口径
 
-模型实际输出是 `[ E1]`（方括号里多一个空格）。用 `/\[(E\d+)\]/g` 严格匹配，
-这些编号**点不开**，而页面完全正常，只有"点了没反应"这一个症状。
+五个页面均为动态 import，manualChunks 将 marked 与 dompurify 提取为 markdown chunk。Element Plus 通过显式子模块导入裁剪，未设置整包 element-plus 的 manualChunks。
 
-同时正则限定 `E\d+`：正文里的 `[2026, 10]` 是数据，不能被替换成引用链接。
+本轮最终 npm run build 实测（Vite 6.4.5，十进制 kB，未压缩）：
 
-### 5.3 引用抽屉必须按"被点的那条消息"查
+| 产物 | 体积 |
+|---|---:|
+| 主入口 JS（index-*.js 中的入口文件） | 120.32 kB |
+| Markdown 渲染 chunk | 70.36 kB |
+| 主样式（index-*.css） | 55.52 kB |
+| 文档页面 JS | 70.07 kB |
 
-同一编号在不同回答里指向完全不同的切片。曾经写成"全局从新到旧找第一个含该编号的回答"，
-结果问过三个问题后，点第一条答案的 `[E1]` 打开的是第三条的原文。
-正确做法：`@click="onAnswerClick($event, message)"`，在 `message.citations` 里查。
+这是单个文件的构建体积。首屏实际下载量受路由、共享 chunk、缓存和压缩影响，各路由样式和脚本也各自独立。更新构建后从 Vite 输出重新记录即可，无需固化带哈希的文件名。
 
-### 5.4 `401` 的会话过期逻辑要豁免登录接口
+## 3. 后端契约
 
-登录密码错也返回 401。若无条件把 401 当"会话过期"，用户输错密码会被踢回登录页并清掉本地状态，
-看起来像"登录了又立刻掉线"。`api.js` 里用 `path.startsWith('/api/auth')` 区分。
+普通 JSON 接口统一信封 { "code": 0, "message": "ok", "data": ... }。登录、注册、刷新、注销和健康检查属于白名单，其余 API 需要 Authorization: Bearer <token>。SSE 的响应体采用事件帧协议，final 事件中的数据是 QaResponse 本身。
 
-### 5.5 令牌位置：`localStorage` 是权衡，不是随手
-
-现在放 `localStorage`（刷新不掉登录）。代价是 XSS 能读到它 —— 所以答案渲染必须过 DOMPurify。
-换到内存（`ref`）可以让 XSS 读不到，但每次刷新都要重新登录。
-**别放进 URL**（会进历史记录、Referer、日志）。
-
-### 5.6 路由：hash 还是 history
-
-现在用 hash 路由，因为 history 模式需要后端把未命中路径回落到 `index.html`，
-而后端是纯 API（未命中就是 404），加回落规则会毁掉"路径不存在"的语义。
-
-想换成 history 模式可以，但**必须同时改后端**（加一个只匹配非 `/api` 路径的转发规则），
-并且要接受"路径不存在不再返回 404"这个代价。这属于跨端改动，别只改前端。
-
----
-
-## 6. 可以放心改的
-
-- 组件库（Element Plus 换 Ant Design Vue / Naive UI / 自研都可以）
-- 布局、配色、字体、图标、深色模式、响应式断点
-- 路由结构、页面拆分、组件粒度
-- 引入 TS / Pinia / 组合式函数的组织方式
-- 交互：流式输出（后端目前是整段返回，要流式得先加 SSE 接口，属于跨端改动）、
-  骨架屏、快捷键、引用高亮、消息复制、错误重试
-- **构建体积**：现在 Element Plus 是整包引入，`npm run build` 产物是 1.14 MB(js) + 367 KB(css)，
-  gzip 后 376 KB。换 `unplugin-vue-components` 按需引入通常能砍掉一半以上 —— 如果重设计时换了组件库，
-  顺手把这块做掉
-
-**唯一不要动的**：第 3 节的接口路径、字段名、状态码语义。
-
----
-
-## 7. 重设计后的验收清单
-
-跑完 `scripts/demo-smoke.sh` 之后再手动过一遍：
-
-- [ ] 未登录访问任意页面 → 跳登录页，登录后回到原页面
-- [ ] 注册新账号 → 自动登录
-- [ ] 密码输错 → 停在登录页并显示"用户名或密码错误"（不被踢、不清状态）
-- [ ] 连续输错 6 次 → 显示"登录尝试过于频繁"（429）
-- [ ] 上传一份新文件 → 列表出现，状态从"等待切片"变为"已切片"
-- [ ] 点"向量化" → 提示条数与 token 消耗
-- [ ] 提一个文档内问题 → 答案带可点编号，编号能打开抽屉，抽屉里是被引用的那一段
-- [ ] 连问三个问题后，点**第一条**答案的编号 → 打开的是第一条的切片（不是第三条）
-- [ ] 提一个文档外问题 → 显示"材料中未提及"的**中性**样式（不是红色报错）
-- [ ] 令牌过期后任意请求 → 跳登录页（而不是白屏）
-- [ ] 窄屏（≤768px）下至少能用（当前实现没有断点，这是新增要求）
-
----
-
-## 8. 界面看着"不对"但**不是前端 bug** 的四件事
-
-先知道这几条，省得白改：
-
-1. **引用原文里有奇怪的硬换行**（一句话被切成两三行）。这是 PDF 的排版换行被当成正文保留了
-   （已知缺陷 P-23），修在后端解析层，前端只能选择"原样展示"或"合并单换行"两种折中。
-   建议：`white-space: pre-wrap` 原样展示，别在 UI 层偷偷改文本。
-2. **文档状态永远停在"已切片"**，不会出现"可检索"。后端状态机还没推 READY（P2-15）。
-   所以文案不能写成"就绪"——那会让人以为已经能被检索到。
-3. **同一条引用可能出现两次**（如 `[E1][E2]` 指向内容几乎相同的两个切片）。
-   原因是切片重叠区让两个切片包含同一句话，属于切片策略的代价，不是去重没做好。
-4. **`/health` 恒返回 UP**，数据库挂了也 UP。别把"健康"指示建立在它上面。
-
----
-
-## 9. 交接时最容易被忽略的三件事
-
-1. **别把 `api.js` 拆散到各页面**。它是唯一处理"带令牌 + 拆 ApiResponse + 401 清会话"的地方，
-   散开之后这三件事会在每个页面各写一遍，且必然写得不一致。
-2. **别在 UI 层重新计算 token 或耗时**。后端给什么就显示什么（口径已经统一过一轮：
-   `answerMillis` 含自检，`totalTokens` 只含生成）。前端自己加总会得到对不上的数字。
-3. **改完跑一次冒烟脚本**。界面重做最容易坏的是"上传后没刷新列表""拒答被渲染成错误""401 不跳转"
-   这三处，而它们都不会报编译错误。
-
----
-
-## 10. 需要后端配合时找谁
-
-如果重设计需要新的接口能力（流式输出、分页、删除文档、重新向量化进度、引用高亮区间），
-**这些是后端改动**，先说清楚再动手：
-
-| 想要的能力 | 需要后端做什么 | 代价 |
+| 方法 | 路径 | 返回内容 |
 |---|---|---|
-| 答案流式输出 | 加 SSE 接口 + 生成层改造 | 中（要处理自检与流式的先后关系） |
-| 文档列表分页/过滤 | `GET /api/documents` 加 `page/size/status` | 小 |
-| 删除文档 | 新接口 + 级联删切片与向量 | 小 |
-| 引用"跳转原文并高亮" | 新接口返回全文 + 用 `charStart/charEnd` 定位 | 中（要为每个文档存全文或按需重解析） |
-| 状态推进到 READY | 状态机改造 | 中（与入库流程耦合） |
+| POST | /api/auth/register、/api/auth/login | AuthResponse + 刷新 cookie |
+| POST | /api/auth/refresh、/api/auth/logout | 轮换访问令牌 / 吊销当前刷新令牌族 |
+| GET | /api/documents?page=&size=&status= | 分页信封 {items,total,page,size} |
+| POST | /api/documents | multipart，字段名 file |
+| GET | /api/documents/{id} | DocumentView |
+| POST | /api/documents/{id}/ingest | documentId、chunkCount、status |
+| POST | /api/documents/{id}/vectorize | documentId、chunkCount、totalTokens |
+| POST | /api/qa | 完整 QaResponse |
+| POST | /api/qa/stream | SSE（open、delta、final、error） |
+| GET | /api/qa/stream/{streamId}?lastEventId= | 回放原流，未结束时附带 replay-end |
+| GET | /api/metrics/summary?days=7 | 租户内统计、延迟、自检、成本、断线用量 |
+| GET | /health/live、/health/ready、/health | 进程存活 / 数据库就绪（后两者同义） |
+
+接口字段及错误码的完整定义见 [API 契约](api.md)。
+
+### 3.1 认证
+
+默认访问令牌有效期 1800 秒，刷新 cookie 有效期 7 天。刷新令牌使用 httpOnly Cookie，由服务端轮换并在注销时吊销当前令牌族。
+
+对于受保护接口的 401，先通过 api.js 静默刷新一次。刷新失败才清理失效会话并跳回登录。注册和登录成功后保存会话，允许回到 chat、documents、metrics 等工作台路由；其他重定向目标回到问答页。
+
+### 3.2 文档
+
+DocumentView 包含 id、originalName、sha256、fileSize、status、createdAt。失败原因 failReason 目前未出现在响应中。
+
+| 状态 | 界面含义 |
+|---|---|
+| UPLOADED | 等待切片 |
+| PARSING | 解析中 |
+| CHUNKED | 待向量化 |
+| READY | 可检索（切片与向量已就绪） |
+| FAILED | 处理失败，可重试切片 |
+
+向量化接口同步执行并在成功后写 READY，按 token 计费，由用户手动触发。CHUNKED 文档尚未具备完整混合检索所需的向量。
+
+### 3.3 问答
+
+请求为 {question}，最长 500 字。ANSWERED 和 REFUSED 是正常业务结果，FAILED 表示服务异常，非流式返回 503，流式通过 error 事件报告失败及 retryable。
+
+QaResponse 中正常作答的 reason 为 null，拒答可包含 NO_HITS、WEAK_EVIDENCE、MODEL_INSUFFICIENT、UNSUPPORTED、CONTRADICTORY_EVIDENCE 等原因。每个引用的 label 为 E1、E2 等本题局部编号，content 是完整被引用切片，sectionPath 是章节，pageStart/pageEnd 可以为 null，字符区间为 [charStart, charEnd)。
+
+promptTokens 与 completionTokens 仅统计生成侧，answerMillis 包含生成及自检耗时，retrievalMillis 是检索耗时。运行指标接口中的 totalTokens 包含生成与自检两侧用量。
+
+### 3.4 常见错误
+
+| 状态 | 页面处理 |
+|---|---|
+| 400 | 显示后端提供的可读参数错误 |
+| 401 | 登录页显示账号密码错误；保护接口先尝试刷新 |
+| 409 | 显示重复用户名或重复文档等冲突 |
+| 429 | 显示限流提示 |
+| 503 | 显示服务故障；SSE 保留后端给出的 retryable |
+
+## 4. 当前页面的交互
+
+- **首页**，公开落地页，展示项目实际能力及明确标注的界面示例。
+- **登录/注册**，原生 form，提交时检查用户名正则 /^[A-Za-z0-9_]{3,32}$/ 与密码长度 8–64，原生 required 防止空输入，支持显示/隐藏密码和内联错误。后端负责最终约束（包括 BCrypt 的 72 字节限制）。
+- **知识问答**，三栏工作台（窄屏引用抽屉）。支持示例问题、500 字约束、输入法组合状态、Enter 发送、Shift+Enter 换行、按原问题重试、复制答案、复制引用原文和新建问答。用户向上阅读时停止自动滚动，底部可回到最新。
+- **文档管理**，单文件拖放或原生 file input，支持 PDF、DOCX、MD、Markdown、TXT，单份非空且不超过 50 MB。分页、筛选与每页大小进入路由 query，上传成功重置到全部状态第一页。当前页状态数按当前页计算，total 使用后端分页信封。存在 UPLOADED/PARSING 时每三秒轮询，标签页隐藏时暂停轮询；每个文档拥有独立请求状态。
+- **运行指标**，1、7、30 天时间窗口，结果分布、P50/P95 延迟、自检失败率与重试恢复、生成和自检 token 及估算成本；无样本时明确展示缺省数据。固定评估集 10/59（约 17%）是预设拒答题比例，线上拒答率按线上问题分布解读。
+
+## 5. 不能丢的行为
+
+这些约束记录了已出现过的缺陷及其原因。页面重构或组件替换时，应保留语义并回归相关路径。
+
+### 5.1 渲染顺序
+
+ChatView.toHtml 先将引用编号替换成链接，再通过 marked 解析 Markdown，最后使用 DOMPurify 净化完整 HTML，才交给 v-html。
+
+```js
+const linked = String(text || '').replace(
+  /\[\s*(E\d+)\s*\]/g,
+  '<a class="cite-link" href="#cite-$1">[$1]</a>',
+)
+return DOMPurify.sanitize(marked.parse(linked), { USE_PROFILES: { html: true } })
+```
+
+如果先净化再追加标签，后来插入的 HTML 会绕过净化。如果在替换前将标签转义，则链接可能成为普通文本。用户提问、候选文本与证据原文均使用 Vue 文本插值，保留原文字面内容。
+
+### 5.2 引用编号识别
+
+保留 /\[\s*(E\d+)\s*\]/g 的语义。后端已规范化定稿的引用编号，但旧记录或模型曾出现 [ E1] 等带空格的形式，忽略这些格式会产生肉眼难以发现的不可点击编号。
+
+编号仅匹配 E 加数字，正文中的 [2026, 10]、[1] 等数据保留原样。
+
+### 5.3 引用必须按对应问答查找
+
+onAnswerClick(event, turn) 从 turn.citations 查找编号，同一编号在不同问题中可能代表不同切片。曾经全局查找 E1 会让早期答案的链接打开最近一题的原文。保留对应 question、文档名、章节、页码、字符区间及切片原文，空页码要显示“无页码”。
+
+### 5.4 会话失效与登录失败
+
+api.js 区分 /api/auth 路径。登录密码错误也返回 401，如果按受保护接口的会话过期流程处理，会发生登录页面重定向或错误清会话。
+
+多个并发 401 必须共用 tryRefresh 的同一个 Promise。刷新令牌一次性轮换，并发使用同一枚令牌会触发后端重放检测、吊销整族。
+
+### 5.5 令牌存放
+
+当前访问令牌在 localStorage，刷新不丢会话，因此 Markdown 最后净化尤为重要。刷新令牌在 httpOnly Cookie 中。URL 会进入历史记录、Referer 和日志，不能承载令牌。用户资料通过响应式 currentUserRef 更新，避免退出 A、登录 B 后仍显示 A。
+
+### 5.6 Hash 路由
+
+使用 hash 路由避免给纯 API 后端增加任意路径回落到 index.html 的规则，其中未匹配的 API 路径仍有明确的错误语义。改用 history 模式需要同步设计服务器的静态路由回落与 API 边界。
+
+### 5.7 流式更新必须持有同一个响应式对象
+
+ask 创建 reactive 的 turn，放入 turns 数组，runTurn(turn) 中的 onDelta、onReconnecting、onFinal 及错误处理始终修改该对象。定稿通过 Object.assign 原地更新。
+
+SSE 回调闭包持有的是创建时的对象引用。如果流式过程中直接把数组元素替换为另一对象，后续 delta 仍写入旧对象，界面可能只显示最初几个字。重试复用对应 turn 和该 turn.question，避免生成重复提问或误重试最后一题。
+
+### 5.8 两段式结果及指标口径
+
+候选 delta 文本只能以“待校验”状态展示。final 到达后才渲染真正回答及引用，不可把候选内容当作已核验答案。拒答是中性业务结果，服务故障独立展示，并根据后端 retryable 决定是否提供重试。
+
+answerMillis 表示生成与自检合计的回答耗时，因此 UI 标注“回答”，不能把该数字当作单次模型生成耗时。promptTokens + completionTokens 可标为“生成 token”，而运行指标的 totalTokens 是生成和自检的累计用量，包含已返回用量的自检重试。检索耗时、回答耗时都来自后端；两者相加是这两个服务端阶段之和，不包含浏览器网络等待等开销。
+
+### 5.9 SSE 鉴权和续传
+
+fetch + ReadableStream 可以带 Bearer 请求头，原生 EventSource 缺少自定义鉴权头的能力。SSE 按空行完成一帧，保留跨包的 UTF-8、CRLF 和半帧缓冲；只有完整事件推进 lastEventId，重放事件按编号去重。
+
+网络断开且已取得 streamId 后，通过 GET 接口继续原任务，避免重新 POST 导致重复生成、增加费用。界面显示“重连中”。收到 final 或明确 error 后结束本轮，不能继续重试。服务端回放只允许原创建者，过期/非本人流返回 404。
+
+### 5.10 异步列表与文档操作
+
+筛选、翻页、时间窗口切换都可能导致多个请求响应乱序，使用递增 requestId 丢弃迟到的旧响应。列表轮询只处理 UPLOADED/PARSING，否则 CHUNKED（等待手动向量化）会导致轮询永久运行。分页 total 是后台筛选结果总数，不能用当前页 items.length 代替。
+
+### 5.11 主动注销需阻止静默恢复
+
+api.logout 先写入主动退出标记 amo-rag.signed-out 并清理本地会话，等待已在途的刷新请求结束后再调用注销接口。tryRefresh 在主动退出期间跳过刷新，迟到的刷新响应也不能重新保存令牌。
+
+注销接口的 HTTP 状态、业务响应及网络异常都需要处理。断网或服务端失败时，本地仍退出，登录页的内联提示明确说明服务端注销未确认。即使原 httpOnly Cookie 尚有效，主动退出标记也阻止静默登录，成功显式登录/注册后才清除该标记。
+
+## 6. 回归与验收
+
+```bash
+cd web
+npm ci
+npm test
+npm run build
+```
+
+当前前端 Node 测试覆盖 SSE 分包、续传、401 更新令牌、不可重试的 error，以及本地注销、HTTP 500/断网、在途刷新与退出竞争。
+
+真实 HTTP 浏览器回归需先构建前端，再在项目根目录运行：
+
+```bash
+REQUIRE_DB=1 RUN_BROWSER_E2E=1 ./scripts/mvn25.sh -Dtest=QaStreamHttpTest test
+```
+
+该用例通过模拟问答服务验证实际 Spring HTTP 连接断开、同一任务回放定稿、一次 POST、引用原文与真实浏览器渲染，不需要模型调用。如果本机浏览器使用非默认 Edge，可设置 QA_BROWSER_PATH，Playwright 模块位置可通过 PLAYWRIGHT_MODULE 指定。
+
+页面修改还要实际检查：
+
+- 保护路由跳转登录、注册/登录、密码错误、注销与再次登录。
+- 文件类型/大小限制、上传后筛选重置、状态轮询、翻页和每行操作。
+- 第一题与后续问题同为 E1 时各自能打开正确的原文。
+- 旧失败问题重试不增加重复用户消息，候选文本不会作为定稿保留。
+- 断线续传和服务异常可读反馈。
+- 1440px 桌面与 390px 手机布局、键盘可达性及控制台组件解析警告。
+
+## 7. 已知边界与后续改进
+
+- 工作台问答历史仅存当前页面会话，暂未提供历史查询和持久化接口。
+- 没有主动停止生成的端到端接口。客户端断开连接后服务端仍然执行原任务，这是断线续传的设计取舍。仅停止浏览器接收会继续消耗模型 token，且当前自动续传还可能恢复连接。真正停止生成需要服务端新增由流归属保护的取消操作，将取消信号传递到模型调用、自检和指标记录，并明确取消与定稿竞争的语义。
+- 续传为单实例内存缓冲，最多 256 条流、每条最多 2000 普通事件及终态事件、5 分钟过期，不支持服务重启或跨实例。参见 [API 契约](api.md) 和 README。
+- 引用原文刻意保留换行及字符区间。PDF 排版可能带来硬换行，重叠切片也可能包含近似内容。界面不得随意修改证据原文。
+- 后端尚无文档删除、全文预览/高亮、解析失败原因返回或上传/向量化的实时进度接口。
+- 目前没有多标签页刷新协调。新增跨端能力、长期历史或取消服务时，需要同步设计鉴权和费用口径。
+
+其它待办与已落地改进参见 [前端改进清单](frontend-improvements.md)。

@@ -1,186 +1,61 @@
-# 前端改进清单（只写方案，不含实现）
+# 前端改进清单（实施状态与后续计划）
 
-> 对象：`web/`（Vue 3.5 + Vite 6 + Element Plus，纯 JS，4132 行）
-> 现状：`ChatView 1180` / `HomeView 955` / `App.vue 705` / `DocumentsView 536` / `LoginView 366` / `api.js 327`
-> 依赖只有 5 个（vue、vue-router、element-plus、marked、dompurify），devDeps 只有 vite 与 vue 插件。
-> 写这份清单的时点：后端刚完成 264 个测试的收尾，接口契约有一批变动，前端还没跟上。
+> 当前实现为 Vue 3.5 + Vite 6 + JavaScript，使用原生组件和自主 CSS，按需引入 Element Plus 消息服务。维护时以 [前端交接文档](handoff-frontend.md) 及当前代码为准。
+>
+> 原清单中针对分页、状态机、指标面板、流式错误、构建体积的首轮建议已落地，以下保留问题编号和取舍，便于追溯。
 
----
+## 1. P0 契约和正确性
 
-## 0. 先对齐后端契约（这几处不改前端就是错的）
-
-| 后端变动 | 前端现状 | 影响 |
+| 原编号 | 改进项 | 当前状态与实现 |
 |---|---|---|
-| `GET /api/documents` 改为返回 `{items,total,page,size}` | `api.js` 里临时 `.then(p => p.items)`，`size=200` 写死 | **超过 200 份文档后，第 201 份开始永远看不到**，且用户不知道还有更多 |
-| 文档状态机：`UPLOADED → PARSING → CHUNKED → READY`，失败为 `FAILED` | `DocumentsView:24` 注释写着"READY / EMBEDDING 后端还没开始写"（READY 现在会写了），`EMBEDDING` 后端**根本不存在** | 注释误导后来者；`EMBEDDING` 是个永远不会出现的分支 |
-| `GET /api/metrics/summary?days=7` 已上线 | 没有界面 | 后端能算单题成本、P50/P95、拒答率，但没人看得见 |
-| SSE `error` 事件带 `retryable` | `ChatView` 的 catch 里只弹一句"调用失败" | 该自动重试的没重试，不该重试的让用户白等 |
+| 1.1 | 顶栏用户名响应式 | 已完成。api.js 的 currentUserRef 在 saveSession 和 clearSession 中同步更新，App 通过 computed 读取。 |
+| 1.2 | 文档分页、状态筛选 | 已完成。api.listDocuments 保留 {items,total,page,size} 信封。原生分页与状态下拉同步至路由 query，局部状态计数明确标注当前页。 |
+| 1.3 | 流式错误区分可重试 | 已完成。askStream 保留 retryable，ChatView 仅对可重试故障显示重试按钮，并复用该条问答的 question 和 reactive turn。 |
+| 1.4 | 文档状态与后端对齐 | 已完成。UPLOADED / PARSING / CHUNKED / READY / FAILED，向量化成功后进入 READY。未定义 EMBEDDING 这一状态。 |
+| 新增 | 分页与时间范围响应乱序 | 已完成。DocumentsView、MetricsView 以 requestId 丢弃迟到的旧请求结果。 |
+| 新增 | 本地退出后被静默刷新恢复 | 已完成。退出调用检查 HTTP 和业务响应，失败时在登录页提示。主动退出标记阻止静默刷新，且等待在途刷新后注销服务端会话。 |
 
----
+验收包括登录 A、退出、登录 B 后立即显示正确用户，造多页文档检查翻页与筛选，以及提前失败问题重试后无重复用户消息。
 
-## 1. P0：会出错或会让用户做错判断
+## 2. P1 使用体验与数据可视化
 
-### 1.1 顶栏用户名不随登录切换更新（review N13）
-
-**位置**：`src/App.vue:15`
-
-```js
-const user = computed(() => currentUser())
-```
-
-`currentUser()` 读的是 `localStorage` —— **不是响应式源**，computed 不会因为登录/登出而重算。
-表现：A 退出、B 登录，顶栏还显示 A。
-
-**改法（任选，推荐第一种）**：
-
-```js
-// api.js：把当前用户做成 ref，saveSession/clearSession 时同步
-const currentUserRef = ref(readUserFromStorage())
-export function currentUser() { return currentUserRef.value }
-export function saveSession(payload) { /* ... */ currentUserRef.value = payload }
-export function clearSession() { /* ... */ currentUserRef.value = null }
-```
-
-`App.vue` 改成 `const user = computed(() => currentUser())` 即可自动生效（读的是 ref）。
-**不要**改成 `watch(route, ...)` —— 那只在路由变化时刷新，同一页面内切换账号仍然错。
-
-**验收**：登录 A → 退出 → 登录 B，顶栏立即显示 B，无需刷新页面。
-
-### 1.2 文档列表没有分页 UI
-
-**位置**：`src/views/DocumentsView.vue` 全表 + `api.js:listDocuments`
-
-现在是一次拿 200 条渲染，没有 `total`、没有翻页、没有状态筛选。
-
-**改法**：
-
-1. `api.js` 提供 `listDocuments({ page, size, status })`，返回整个信封（不要在这里 `.items`）。
-2. `DocumentsView` 加三样东西：
-   - `el-pagination`（`layout="prev, pager, next, total"`，绑定 `total`）
-   - 状态筛选下拉（选项取 `UPLOADED / CHUNKED / READY / FAILED`，**不要放 `EMBEDDING`**）
-   - 切换页码/筛选时重新请求，并保留当前 `page` 到 `route.query`（刷新后不跳回第 1 页）
-3. 统计条（现在按 `documents` 本地 filter 算）要改成**基于后端统计**——分页后本地只剩当前页，算出来是错的。
-   后端目前没有聚合接口，两个选择：加一个 `GET /api/documents/stats`，或先只显示当前页数字并注明"当前页"。
-
-**验收**：造 120 份文档 → 默认每页 20 → 翻页正确 → 筛选 `FAILED` 只剩失败项 → 刷新页面仍在第 3 页。
-
-### 1.3 流式错误没有区分「可重试」与「不可重试」
-
-**位置**：`src/views/ChatView.vue` 的 `catch`，`src/api.js:askStream`
-
-后端 `error` 事件里带 `retryable`（`ChatException.retryable()` 透传），前端没消费。
-
-**改法**：
-
-```js
-// api.js 里已经在抛 ApiError 时挂了 retryable，ChatView 里按它分支
-catch (e) {
-  if (e.retryable) {
-    // 显示"重试"按钮（复用现有的重试按钮），而不是一句错误提示
-  } else {
-    // 提示用户"这个问题暂时无法回答"，不要给重试按钮——重试也会失败
-  }
-}
-```
-
-**验收**：断开后端 → 提问 → 出现带重试的失败卡片；后端恢复 → 点重试成功。
-
-### 1.4 状态注释与现实脱节
-
-**位置**：`src/views/DocumentsView.vue:8-9, 25`
-
-注释仍写着"后端状态机还没推 READY"、"先映射好文案"。现在 `READY` 会真的出现，`EMBEDDING` 永远不会。
-**改法**：删 `EMBEDDING` 分支（后端没有"向量化中"这个状态，`/vectorize` 是同步的）；
-注释改成"READY 由 `/vectorize` 成功后写入（见 `VectorizeService`），PARSING 是切片过程中间态"。
-**为什么值得改**：这类过期注释会让人（包括面试官）以为你对齐过接口，实际没有。
-
----
-
-## 2. P1：体验与信息密度
-
-### 2.1 文档状态不会自己变
-
-现在上传完要手动刷新才看到 `UPLOADED → CHUNKED`。
-
-**两种改法，按成本排序**：
-
-- **轮询（推荐先做）**：列表页在"存在非终态文档"时每 3 秒拉一次当前页，全部终止后停。
-  ```js
-  let timer
-  watch(() => documents.value.some(d => ['UPLOADED', 'PARSING', 'CHUNKED'].includes(d.status)),
-        (pending) => { clearInterval(timer); if (pending) timer = setInterval(reload, 3000) })
-  // onUnmounted 里 clearInterval
-  ```
-- **SSE（后端要加接口）**：`GET /api/documents/{id}/events`，复用现有的 `SseEmitter` 与 `QaStreamRegistry` 那套。
-  成本明显更高，**除非要做"批量上传实时进度"**，否则轮询够了。
-
-**验收**：上传后不刷新，状态从"已上传"自动走到"可检索"。
-
-### 2.2 上传没有进度
-
-`fetch` 上传拿不到进度。两条路：
-- 用 `XMLHttpRequest` 的 `upload.onprogress`（只为上传走 XHR，其余仍用 fetch）；
-- 或改成 Element Plus 的 `el-upload`（自带进度条，但要接管它的请求逻辑）。
-
-**建议**：单文件 ≤50MB 的场景，进度条价值有限——**至少要给"上传中"的禁用态与按钮 loading**，避免用户重复点击触发重复上传（后端靠 sha256 去重挡得住，但体验是"点了没反应"）。
-
-### 2.3 指标面板（后端已就绪）
-
-`GET /api/metrics/summary?days=7` 返回：
-```
-total / answered / refused / failed / refusalRate / failureRate
-p50RetrievalMs / p95RetrievalMs / p50AnswerMs / p95AnswerMs
-generationPromptTokens / checkPromptTokens / totalTokens
-avgCitations / estimatedCostYuan / avgCostPerQuestionYuan
-```
-
-**改法**：新增 `src/views/MetricsView.vue`（路由 `/metrics`，侧边栏加一项）：
-- 顶部四个数字卡：总题数、拒答率、P95 回答耗时、单题成本
-- 下面一张表：分状态计数 + 两层延迟
-- **关键**：把"线上拒答率"与 `docs/eval-baseline.md` 的评估基线（约 17%）并排放，并写一句
-  "线上明显高于基线，通常说明用户问的问题超出语料范围" —— 否则这个面板只是数字，没有判断。
-
-### 2.4 断线重连不可见
-
-`askStream` 已经会带 `lastEventId` 回 `GET /api/qa/stream/{id}` 续传，但界面上没有任何提示。
-**改法**：在"校验中"的标签旁加一个短暂的状态（如"重连中…"），续传成功后恢复正常。
-否则用户只会看到"光标停住几秒又继续"，以为卡了。
-
----
-
-## 3. P2：工程化（做完 P0/P1 再考虑）
-
-| 项 | 现状 | 建议 |
+| 原编号 | 改进项 | 当前状态与实现 |
 |---|---|---|
-| **路由懒加载** | `HomeView 955` / `ChatView 1180` 全打进主包 | `component: () => import('../views/HomeView.vue')`，主包能少一半 |
-| **构建体积** | 无 `manualChunks` | 把 `element-plus`、`marked` 拆出去，首屏更快 |
-| **代码检查** | 无 ESLint / Prettier | 至少加 ESLint + `vue/essential`，否则"未使用变量/错误依赖数组"这类问题只能靠人眼 |
-| **测试** | **0 个前端测试** | 只给两个纯函数加：`toHtml()`（DOMPurify 顺序）、`parseFrame()`（SSE 帧切分）。这两个是最容易回归的 |
-| **可访问性** | 流式文本无 `aria-live` | 流式区加 `aria-live="polite"`；引用 chip 用 `<button>` 而不是 `<span @click>`，否则键盘无法激活 |
-| **TypeScript** | 纯 JS | 收益明确但成本大（3863 行），**除非要长期维护，否则不做**；如果做，先迁 `api.js`（327 行，类型收益最高） |
+| 2.1 | 文档状态自动更新 | 已完成，UPLOADED、PARSING 时每三秒轮询当前页，终态或离开页面后停止。CHUNKED 等待手动向量化，不能持续轮询。 |
+| 2.2 | 上传进度 | 基础反馈已完成。单文件拖拽和原生 file input 有格式、大小、非空检查，提交中禁止重复上传。百分比进度暂未实现，fetch 本身没有请求上传进度回调。 |
+| 2.3 | 指标面板 | 已完成。运行指标展示问答总量、拒答率、P50/P95 两层耗时、生成/自检 Token、成本、自检重试及断线用量。比较评估基线时说明预设拒答题占 10/59，线上分布不同。 |
+| 2.4 | 断线重连提示 | 已完成。候选待校验、重连中、定稿、拒答、服务异常分别呈现，续传沿用原流。 |
+| 新增 | 证据核对与复制 | 已完成。桌面使用独立引用面板，窄屏使用抽屉，引用按对应题目查找；支持复制回答及原文。 |
+| 新增 | 问答记录与滚动 | 已完成工作台内保留、按原问题重试和滚动跟随控制，历史尚未持久化。 |
+| 新增 | 响应式与键盘操作 | 已完成桌面/移动布局、原生交互控件、引用抽屉键盘焦点控制、减少动效设置。后续可增加系统化无障碍测试。 |
 
----
+## 3. P2 工程化
 
-## 4. 明确不要做的
+| 项 | 当前状态 |
+|---|---|
+| 路由懒加载 | 已完成，五个页面均为动态 import。 |
+| 构建体积 | 已完成按需裁剪。manualChunks 单独提取 marked 与 dompurify，Element Plus 从子组件模块按需加载。最终构建入口 JS 为 120.32 kB，入口 CSS 为 55.52 kB，均为未压缩单文件尺寸，其他路由 chunk 独立。 |
+| 测试 | 当前有 7 条 Node 测试（SSE 4 条、认证 3 条），还有真实 Spring HTTP + 浏览器续传回归。仍可增加 Markdown 净化、引用定位、分页竞态的自动化回归。 |
+| 代码检查 | 尚未配置 ESLint / Prettier。如果引入，优先采用 Vue 基础检查规则并分开提交格式变更。 |
+| TypeScript / Pinia | 当前 JS 和 Vue 响应式状态满足项目规模。如有跨页面复杂状态或其他长期维护需求，再评估迁移。 |
 
-- **不要引入 Pinia**：全局状态只有"当前用户 + 令牌"，一个 `ref` 足够（这也是后端交接文档里的结论）。
-- **不要做多标签页同会话**：刷新令牌带族级重放检测，多标签页同时刷新会被判重放、整族吊销——这是安全设计的代价，不要为了"看起来高级"去绕过它。
-- **不要给 HomeView 加动画库**：955 行里已经有 Hero/特性/链路三段，再堆动效只会拖慢首屏，而它不是产品的主路径。
+新增 Element Plus 组件必须同时引入组件模块和样式。项目当前只使用消息及消息框服务，全局没有注册 Element Plus，也未配置自动导入。Vite 构建成功无法证明组件已解析，新增模板组件须在浏览器检查运行时警告及实际效果。示例见 [组件引入说明](handoff-frontend.md#21-组件与样式如何引入)。
 
----
+## 4. 尚未实现的能力与边界
 
-## 5. 建议的落地顺序
+| 优先级 | 待办 | 取舍与验收 |
+|---|---|---|
+| P1 | 真正停止生成 | 当前服务端在客户端断开后继续生成和自检，且客户端会尝试续传。需新增受流归属保护的取消接口，对原任务传递取消信号、停止不必要的生成/自检调用、保留已消耗费用，并定义已取消与已定稿的竞争状态。取消应可重复调用，验证他人无法取消、取消后不再自动续传、不会发布未经校验的候选；普通网络断开仍应续传。 |
+| P1 | 持久化问答历史 | 当前仅通过 KeepAlive 保留工作台内部记录。跨刷新历史需要按用户/租户访问的查询接口和清理策略。 |
+| P2 | 上传精确百分比及向量化进度 | 上传可评估 XHR 的 upload.onprogress，向量化进度需要后端任务状态或事件支持。 |
+| P2 | 文档搜索、删除与全文预览 | 需要后端对应的检索/删除/全文接口，不能用当前页数据伪装全库搜索，也不能将引用切片当作整份文件。 |
+| P2 | 自动化交互与无障碍测试 | 增加引用净化、历史题重试、过滤乱序及键盘导航用例，并检查新增 Element Plus 组件解析。 |
 
-1. **契约对齐**（半天）：1.4 删 `EMBEDDING` + 改注释；1.2 的 `api.js` 返回信封
-2. **P0**（1 天）：1.1 响应式、1.2 分页 UI、1.3 可重试分支
-3. **P1**（1.5 天）：2.1 状态轮询、2.4 重连提示、2.3 指标面板
-4. **P2**（按需）：懒加载 + ESLint 半天；两个纯函数测试半天
+## 5. 验证依据
 
----
+- npm test 当前 7 条全部通过。
+- npm run build 通过，构建不再包含整包 Element Plus。
+- 本轮改版的浏览器模拟测试覆盖五个主要路由、问答重试、引用定位、路由切换保留、筛选/时间范围竞态、移动端及 SSE 续传。
+- 现有 QaStreamHttpTest 的真实 HTTP 与浏览器回归在独立测试数据库中通过，模型结果由 Mock 提供。运行方式见 [前端交接文档](handoff-frontend.md#6-回归与验收)。
 
-## 6. 面试口径（写完这些怎么讲）
-
-> "前端我做得比较克制：没有为了简历加状态管理库和 TypeScript，因为全局状态只有两个字段。
-> 但和接口对齐的事一件没省——列表分页、状态机文案、流式错误的重试语义、
-> 以及把线上的成本和延迟画像接到评估基线上。前端对我来说不是展示层，是**验证后端契约的第一道关**，
-> 比如 `/health/live` 那次 401 就是端到端才暴露的。"
+发布时仍按 README 的全链路评估与测试门槛执行。页面交互测试使用模拟问答结果，无法测量模型回答质量。

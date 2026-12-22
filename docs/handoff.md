@@ -10,7 +10,7 @@
 
 **L1 + L2 全部打通**：浏览器登录 → 上传 → 解析 → 切片 → 向量化 → 双通道检索 → RRF →
 门控 → 提示词 → 生成 → 引用解析 → 自检 → 拒答 → 点引用看原文。
-后端 290 个测试（24 条依赖真库，库没起时 skip；发布验证执行 `REQUIRE_DB=1` 且确认跳过数为 0），前端有 6 张历史真实截图在 `docs/screenshots/`。浏览器问答回归启用 `RUN_BROWSER_E2E=1`，需先构建前端。
+后端 290 个测试（24 条依赖真库，库没起时 skip；发布验证执行 `REQUIRE_DB=1` 且确认跳过数为 0）。前端当前结构及回归约定见 [前端维护与交接](handoff-frontend.md)，6 张早期版本截图保留在 `docs/screenshots/`。浏览器问答回归启用 `RUN_BROWSER_E2E=1`，需先构建前端。
 **剩下的是 L3（可选增强）与已登记的 P2 项。**
 
 ---
@@ -115,7 +115,7 @@ java -cp <classes;cp> com.ragkb.eval.RetrievalComparison samples/eval/cases.json
 |----|---------|---------|
 | D21 | `JwtTokenProvider` + `JwtAuthFilter` + `SecurityConfig`（默认拒绝）+ `AuthProperties` | `SecurityChainTest` 7 条：无令牌 401、白名单放行、坏令牌 401、**不存在的路径也是 401**（证明拦它的是过滤器链而不是"接口不存在"） |
 | D22 | 注册/登录 + BCrypt + 唯一索引兜底并发 | `AuthServiceTest` 4 条 + `JwtTokenProviderTest` 8 条；登录失败不区分"用户不存在/密码错" |
-| D23–D25 | `web/`：登录 / 文档 / 问答三页；引用抽屉；`scripts/demo-smoke.sh` | 6 张截图见 `docs/screenshots/` |
+| D23–D25 | `web/`：初期登录 / 文档 / 问答三页；引用抽屉；`scripts/demo-smoke.sh` | 6 张早期截图见 `docs/screenshots/`。当前为五页面工作台，见 [前端交接文档](handoff-frontend.md) |
 
 **演示账号**：`demo` / `demo12345`（在开发库里，`scripts/demo-smoke.sh` 会自动注册或登录）。
 

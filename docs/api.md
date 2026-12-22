@@ -238,10 +238,10 @@ refresh cookie 的属性：`HttpOnly`、`SameSite=Strict`、`Path=/api/auth`、�
   "data": {
     "question": "混合检索的 recall@5 是多少？",
     "status": "ANSWERED",
-    "answer": "混合检索的 recall@5 是 1.0000[1]。",
+    "answer": "混合检索的 recall@5 是 1.0000[E1]。",
     "citations": [
       {
-        "label": "1",
+        "label": "E1",
         "chunkId": 3021,
         "documentId": 12,
         "documentTitle": "eval-baseline",
@@ -321,7 +321,7 @@ refresh cookie 的属性：`HttpOnly`、`SameSite=Strict`、`Path=/api/auth`、�
 | `total` / `answered` / `refused` / `failed` | long | 提问总数与三态计数 |
 | `refusalRate` / `failureRate` | double | 拒答率、失败率 |
 | `p50RetrievalMs` / `p95RetrievalMs` | double | 检索耗时中位/95 分位 |
-| `p50AnswerMs` / `p95AnswerMs` | double | 生成耗时中位/95 分位 |
+| `p50AnswerMs` / `p95AnswerMs` | double | 回答耗时（生成与自检合计）中位/95 分位 |
 | `generationPromptTokens` / `generationCompletionTokens` | long | 生成侧 token |
 | `checkPromptTokens` / `checkCompletionTokens` | long | 逐句自检侧 token |
 | `checkedQuestions` / `checkFailedQuestions` | long | 已记录的自检题数及最终自检失败题数 |

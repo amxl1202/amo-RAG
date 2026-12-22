@@ -26,17 +26,17 @@
 
 ### 1.1 表单设计（`web/src/views/LoginView.vue`）
 
-一个组件复用两种模式，`mode` 在 `login` / `register` 之间切换，只有按钮文案和提示不同。
+一个组件复用两种模式，`mode` 在 `login` / `register` 之间切换。原生表单根据模式设置密码 autocomplete，支持显示或隐藏密码。
 
 | 项 | 做法 |
 |---|---|
 | 字段 | `username`、`password`，`reactive` 单个对象 |
-| 校验 | Element Plus `el-form` + `rules`，`blur` 触发，与后端口径**逐字对齐**：`/^[A-Za-z0-9_]{3,32}$/`、长度 8–64 |
-| 提交前 | `formRef.value.validate()`，不通过直接 return |
+| 校验 | 原生 `<form>` 与 `required`，提交时由 `submit()` 检查用户名 `/^[A-Za-z0-9_]{3,32}$/`、密码长度 8–64；后端额外校验 BCrypt 的 72 字节上限 |
+| 提交前 | 校验失败时设置 `error` 并返回，表单内显示提示 |
 | 提交中 | `loading` 置真 → 按钮禁用，防连点 |
-| 成功后 | `saveSession()` 写 localStorage（key `amo-rag.token` / `amo-rag.user`）→ 跳 `route.query.redirect || '/chat'` |
-| 失败 | `ElMessage.error(e.message)`，直接展示后端返回的中文 |
-| 演示 | `demo-fill` 按钮一键填入 `demo / demo12345` |
+| 成功后 | `saveSession()` 写 `amo-rag.token` / `amo-rag.user` 并清除主动退出标记 → 仅允许跳 chat、documents、metrics 工作台路由，否则回 `/chat` |
+| 失败 | 将 `e.message` 显示在表单内的错误提示 |
+| 退出 | 先清本地会话并记录 `amo-rag.signed-out`，等待在途刷新，调用后端注销；失败时在登录页显示服务端注销未确认，阻止残留 cookie 静默恢复会话 |
 
 两个细节值得说：前端校验只是**体验**，后端 `@Valid` 才是**约束**（前端能绕过）；`api.js` 对 `/api/auth` 路径豁免了「401 自动刷新」逻辑 —— 否则登录密码错会触发一次无意义的刷新，还会把用户踢回登录页。
 
@@ -121,7 +121,7 @@ JWT 的 tenant claim → AuthPrincipal.tenantId → Service 方法第一个/最�
 
 ### 3.1 前端
 
-`el-upload` 拖拽区，`accept=".pdf,.docx,.md,.markdown,.txt"`（与后端 `ParserRegistry` 白名单同源），`uploading` 状态锁住整块区域防重复提交，提示文案写死 50MB。
+原生文件输入和拖放区，`accept=".pdf,.docx,.md,.markdown,.txt"` 与后端格式白名单一致。上传前校验格式、非空和 50 MB 上限，`uploading` 防止重复请求。成功后重置到全部状态第一页，等待解析时自动轮询；切片完成后由用户手动向量化。文件列表分页 total 来自 API 信封。
 
 ### 3.2 后端 `DocumentService.upload`
 
@@ -198,7 +198,9 @@ IngestService.ingest：查文档（带 tenant）→ 状态 PARSING
                           chunk_embeddings(READY) ──→ 检索 → 生成 → 自检 → 指标
 ```
 
-状态机：`UPLOADED → PARSING → CHUNKED → READY`，任何一步失败 → `FAILED`（带 `fail_reason`）。`EMBEDDING` 在注释里声明了但当前没有代码写入。
+状态机为 `UPLOADED → PARSING → CHUNKED → READY`，解析与切片失败进入 `FAILED`（带 `fail_reason`），向量化成功后才写 `READY`。向量化失败返回错误，前端显示服务端提示，当前没有单独的 `EMBEDDING` 持久化状态。
+
+前端通过 SSE 的 `delta` 显示待校验候选，收到 `final` 才渲染定稿和引用。同一个 reactive 问答对象承接全部回调，断开后使用原流 ID 续传。当前服务端没有主动取消任务的接口，关闭或中断浏览器连接后仍可能继续产生模型费用。详见 [前端交接文档](handoff-frontend.md)。
 
 ---
 
