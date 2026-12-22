@@ -15,6 +15,7 @@ import { ref } from 'vue'
 
 const TOKEN_KEY = 'amo-rag.token'
 const USER_KEY = 'amo-rag.user'
+const SIGNED_OUT_KEY = 'amo-rag.signed-out'
 
 /**
  * 当前用户做成 ref(review N13)。
@@ -58,6 +59,7 @@ export function currentUser() {
 }
 
 export function saveSession(payload) {
+  localStorage.removeItem(SIGNED_OUT_KEY)
   localStorage.setItem(TOKEN_KEY, payload.token)
   localStorage.setItem(USER_KEY, JSON.stringify({ username: payload.username, role: payload.role }))
   currentUserRef.value = { username: payload.username, role: payload.role }
@@ -67,6 +69,13 @@ export function clearSession() {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
   currentUserRef.value = null
+}
+
+function expireSession() {
+  // 主动退出期间，迟到的 401 不应覆盖退出导航。
+  if (localStorage.getItem(SIGNED_OUT_KEY)) return
+  clearSession()
+  sessionExpiredHandler()
 }
 
 /**
@@ -79,11 +88,12 @@ export function clearSession() {
 let refreshing = null
 
 export async function tryRefresh() {
+  if (localStorage.getItem(SIGNED_OUT_KEY)) return null
   if (!refreshing) {
     refreshing = fetch('/api/auth/refresh', { method: 'POST', credentials: 'same-origin' })
             .then((response) => (response.ok ? response.json() : null))
             .then((payload) => {
-              if (payload && payload.code === 0) {
+              if (payload && payload.code === 0 && !localStorage.getItem(SIGNED_OUT_KEY)) {
                 saveSession(payload.data)
                 return payload.data
               }
@@ -95,6 +105,18 @@ export async function tryRefresh() {
             })
   }
   return refreshing
+}
+
+async function logout() {
+  // 服务端注销失败时 cookie 可能仍有效，显式退出后必须阻止静默刷新，直到重新登录。
+  localStorage.setItem(SIGNED_OUT_KEY, '1')
+  clearSession()
+  // 等已发出的刷新完成，再注销新的 cookie，避免轮换与注销竞争。
+  // 刷新本身失败不应中断注销：否则服务端会话不会被吊销。
+  await refreshing?.catch(() => {})
+  const result = await request('/api/auth/logout', { method: 'POST' })
+  if (result?.loggedOut !== true) throw new ApiError('服务器未确认注销会话', 0)
+  return result
 }
 
 async function request(path, { method = 'GET', body, form } = {}) {
@@ -131,8 +153,7 @@ async function request(path, { method = 'GET', body, form } = {}) {
       response = await send()
     }
     if (response.status === 401) {
-      clearSession()
-      sessionExpiredHandler()
+      expireSession()
       throw new ApiError('登录已失效,请重新登录', 401)
     }
   }
@@ -255,8 +276,7 @@ async function fetchStream(path, options = {}) {
     const renewedToken = currentToken && currentToken !== token ? currentToken : (await tryRefresh())?.token
     if (renewedToken) response = await send(renewedToken)
     if (response.status === 401) {
-      clearSession()
-      sessionExpiredHandler()
+      expireSession()
       throw new ApiError('登录已失效，请重新登录', 401)
     }
   }
@@ -340,7 +360,6 @@ export const api = {
   ask: (question) => request('/api/qa', { method: 'POST', body: { question } }),
   /** 运行指标聚合:总数/拒答率/两层延迟分位/token 与成本(后端已就绪)。 */
   metricsSummary: (days = 7) => request(`/api/metrics/summary?days=${days}`),
-  logout: () => fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
-          .catch(() => null),
+  logout,
   askStream,
 }
