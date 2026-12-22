@@ -107,7 +107,8 @@ public class QaService {
                     : QaAnswer.Status.REFUSED;
             String text = status == QaAnswer.Status.FAILED ? "" : PromptBuilder.INSUFFICIENT;
             return new QaAnswer(question, status, text, List.of(), gate, null, List.of(),
-                    0, 0, hits.anyDegraded(), 0, 0, 0, 0, retrievalMillis, 0, null);
+                    0, 0, hits.anyDegraded(), 0, 0, 0, 0, retrievalMillis, 0, null,
+                    status == QaAnswer.Status.FAILED);
         }
 
         List<ScoredChunk> fused = fuser.fuse(hits.vectorHits(), hits.keywordHits(), RRF_K, channelLimit)
@@ -127,7 +128,7 @@ public class QaService {
             return new QaAnswer(question, QaAnswer.Status.FAILED, "",
                     List.of(), gate, null, List.of(), fused.size(), prompt.citations().size(),
                     hits.anyDegraded(), 0, 0, 0, 0, retrievalMillis,
-                    (System.nanoTime() - answerStarted) / 1_000_000, null);
+                    (System.nanoTime() - answerStarted) / 1_000_000, null, e.retryable());
         }
 
         ParsedAnswer parsed = new CitationParser().parse(generated.text(), prompt);
@@ -137,17 +138,18 @@ public class QaService {
         // 引用列表必须跟着"留下来的句子"走:展示文本是 verdict.text(),
         // 若这里仍返回原答案的全部编号,前端就会出现"面板里挂着正文中找不到的编号" ——
         // 直接违反"每句话都能追溯"这条对用户的承诺
-        List<Citation> cited = verdict.refuse() ? List.of()
+        List<Citation> cited = verdict.refuse() || verdict.unavailable() ? List.of()
                 : parsed.citations().stream()
                         .filter(citation -> verdict.keptLabels().contains(citation.label()))
                         .toList();
 
-        return new QaAnswer(question,
-                verdict.refuse() ? QaAnswer.Status.REFUSED : QaAnswer.Status.ANSWERED,
+        QaAnswer.Status status = verdict.unavailable() ? QaAnswer.Status.FAILED
+                : verdict.refuse() ? QaAnswer.Status.REFUSED : QaAnswer.Status.ANSWERED;
+        return new QaAnswer(question, status,
                 verdict.text(), cited,
                 gate, verdict, parsed.unknownLabels(), fused.size(), prompt.citations().size(),
                 hits.anyDegraded(), generated.promptTokens(), generated.completionTokens(),
                 verdict.checkPromptTokens(), verdict.checkCompletionTokens(),
-                retrievalMillis, answerMillis, generated.model());
+                retrievalMillis, answerMillis, generated.model(), verdict.retryable());
     }
 }

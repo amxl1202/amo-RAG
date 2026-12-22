@@ -15,6 +15,7 @@ data/
 .idea/
 *.iml
 .vscode/
+.workbuddy/
 
 # 日志
 *.log

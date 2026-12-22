@@ -21,7 +21,7 @@ public class DocumentEntity {
     /** 用户看到的原始文件名 */
     private String originalName;
 
-    /** 内容摘要(hex),全库唯一,作为去重与内容寻址存储的键 */
+    /** 内容摘要(hex),在同一租户内唯一,用于上传去重。 */
     private String sha256;
 
     private Long fileSize;

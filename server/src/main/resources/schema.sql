@@ -162,4 +162,10 @@ CREATE INDEX IF NOT EXISTS idx_documents_tenant_created ON documents (tenant_id,
 -- 返回全局数字 —— 多租户上线后 B 能看到 A 的题量与成本,那是聚合层面的泄漏。
 ALTER TABLE qa_records ADD COLUMN IF NOT EXISTS tenant_id BIGINT NOT NULL DEFAULT 1;
 
+-- 历史记录缺少尝试次数,保留 NULL 避免把未知自检行为统计为成功。
+ALTER TABLE qa_records ADD COLUMN IF NOT EXISTS check_attempts INT;
+ALTER TABLE qa_records ADD COLUMN IF NOT EXISTS check_invalid_outputs INT;
+ALTER TABLE qa_records ADD COLUMN IF NOT EXISTS check_invalid_index_outputs INT;
+ALTER TABLE qa_records ADD COLUMN IF NOT EXISTS stream_disconnected BOOLEAN;
+
 CREATE INDEX IF NOT EXISTS idx_qa_records_tenant_created ON qa_records (tenant_id, created_at DESC);

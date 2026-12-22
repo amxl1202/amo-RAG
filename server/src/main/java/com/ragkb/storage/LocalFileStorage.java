@@ -14,8 +14,8 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 
 /**
- * 本地磁盘存储:./data/files/{yyyy}/{MM}/{sha256}.{ext}
- * 按内容摘要命名 —— 同一内容天然只有一份,删除逻辑也因此可推理。
+ * 本地磁盘存储:./data/files/{yyyy}/{MM}/{sha256}-{unique}.{ext}
+ * 每次上传独立落盘,避免并发请求或不同租户共享一个可被补偿删除的文件。
  */
 @Slf4j
 @Component
@@ -29,13 +29,18 @@ public class LocalFileStorage implements FileStorage {
 
     @Override
     public StoredFile store(String digestHex, String extension, InputStream content) {
-        Path target = pathOf(digestHex, extension);
+        Path directory = root.resolve(LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy/MM")));
+        Path target = null;
         try {
-            Files.createDirectories(target.getParent());
-            // 内容寻址意味着目标路径可预测:同内容重复写入用 REPLACE 覆盖,结果等价
+            Files.createDirectories(directory);
+            // createTempFile 原子创建独立文件;只有本次写入完整后,路径才会交给数据库。
+            target = Files.createTempFile(directory, digestHex + "-", "." + extension);
             long size = Files.copy(content, target, StandardCopyOption.REPLACE_EXISTING);
             return new StoredFile(relative(target), size);
         } catch (IOException e) {
+            if (target != null) {
+                delete(relative(target));
+            }
             log.error("store file failed: {}", target, e);
             throw new ApiException(500, "文件落盘失败");
         }
@@ -58,11 +63,6 @@ public class LocalFileStorage implements FileStorage {
         } catch (IOException e) {
             throw new ApiException(404, "文件不存在或已被清理");
         }
-    }
-
-    private Path pathOf(String digestHex, String extension) {
-        String month = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy/MM"));
-        return root.resolve(month).resolve(digestHex + "." + extension);
     }
 
     private String relative(Path absolute) {

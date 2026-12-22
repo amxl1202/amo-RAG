@@ -170,6 +170,8 @@ public class DashScopeChatModel implements ChatModel {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ChatException("流式生成被中断", false, e);
+        } catch (java.io.IOException | java.io.UncheckedIOException e) {
+            throw new ChatException("流式生成发生网络故障", true, e);
         } catch (Exception e) {
             throw new ChatException("流式生成失败: " + e.getClass().getSimpleName()
                     + " " + e.getMessage(), false, e);
@@ -181,6 +183,9 @@ public class DashScopeChatModel implements ChatModel {
         }
         if (answer.isEmpty()) {
             throw new ChatException("流式响应没有产出任何内容", false);
+        }
+        if (!done[0]) {
+            throw new ChatException("流式响应在结束标记前中断", true);
         }
         long elapsed = (System.nanoTime() - startedAt) / 1_000_000;
         return new ChatResponse(answer.toString(), properties.model(),

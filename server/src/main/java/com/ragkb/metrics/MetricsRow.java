@@ -40,5 +40,21 @@ public class MetricsRow {
 
     private Long checkCompletionTokens;
 
+    private Long checkedQuestions;
+
+    private Long checkFailedQuestions;
+
+    private Long checkRetriedQuestions;
+
+    private Long checkRecoveredQuestions;
+
+    private Long checkInvalidOutputQuestions;
+
+    private Long checkInvalidIndexQuestions;
+
+    private Long disconnectedStreamQuestions;
+
+    private Long disconnectedStreamTokens;
+
     private Double avgCitations;
 }

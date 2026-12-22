@@ -95,4 +95,23 @@ class MetricsSummaryTest {
         assertThat(summary.p50RetrievalMs()).isZero();
         assertThat(summary.days()).isEqualTo(30);
     }
+
+    @Test
+    void checkRatesUseOnlyMeasuredAndRetriedQuestions() {
+        MetricsRow row = row();
+        row.setCheckedQuestions(4L);
+        row.setCheckFailedQuestions(1L);
+        row.setCheckRetriedQuestions(2L);
+        row.setCheckRecoveredQuestions(1L);
+        row.setCheckInvalidOutputQuestions(2L);
+        row.setCheckInvalidIndexQuestions(1L);
+        row.setDisconnectedStreamQuestions(1L);
+        row.setDisconnectedStreamTokens(500L);
+        MetricsSummary summary = MetricsSummary.from(row, prices(), 7);
+        assertThat(summary.checkFailureRate()).isEqualTo(0.25);
+        assertThat(summary.checkRetrySuccessRate()).isEqualTo(0.5);
+        assertThat(summary.checkInvalidIndexQuestions()).isEqualTo(1);
+        assertThat(summary.disconnectedStreamQuestions()).isEqualTo(1);
+        assertThat(summary.disconnectedStreamTokens()).isEqualTo(500);
+    }
 }

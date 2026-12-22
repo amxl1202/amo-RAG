@@ -8,8 +8,7 @@ import { getToken, tryRefresh } from './api'
  * (未命中就是 404)。用 hash 就不必为了前端加一条"什么都回落到 index"的路由规则 ——
  * 那条规则会让后端失去"路径不存在"的语义,和刚建立的"默认拒绝"风格相冲突。
  *
- * 视图全部懒加载(改进清单 P2):HomeView/ChatView 各近千行,全打进主包会让
- * 首屏多背一份用不到的代码;拆开后每个页面按需拉取。
+ * 视图懒加载使公开首页不必同时下载问答渲染器和文档管理依赖。
  */
 const router = createRouter({
   history: createWebHashHistory(),

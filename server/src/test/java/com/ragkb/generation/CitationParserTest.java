@@ -86,6 +86,7 @@ class CitationParserTest {
         assertThat(answer.sentences().get(0).citations())
                 .extracting(Citation::label).containsExactly("E1", "E2");
         assertThat(answer.citations()).hasSize(2);
+        assertThat(answer.sanitized()).isEqualTo("两段共同支撑[E1][E2]。");
     }
 
     @Test
@@ -95,6 +96,7 @@ class CitationParserTest {
                 .extracting(Citation::label).containsExactly("E1");
         assertThat(parser.parse("甲[e1]。", prompt(2)).citations())
                 .extracting(Citation::label).containsExactly("E1");
+        assertThat(parser.parse("甲【e01】。", prompt(2)).sanitized()).isEqualTo("甲[E1]。");
     }
 
     @Test
@@ -136,6 +138,29 @@ class CitationParserTest {
         assertThat(answer.sentences().get(1).blank()).isTrue();
         assertThat(answer.contentSentences()).isEqualTo(1);
         assertThat(answer.citationCoverage()).isEqualTo(1.0);
+    }
+
+    @Test
+    void citationAfterSentencePunctuationBelongsToUncitedSentence() {
+        ParsedAnswer answer = parser.parse("支持 PDF。 [E1][E2]签名算法为 HMAC-SHA256.[E3]", prompt(3));
+        assertThat(answer.sentences()).hasSize(2);
+        assertThat(answer.sentences().get(0).citations()).extracting(Citation::label).containsExactly("E1", "E2");
+        assertThat(answer.sentences().get(1).citations()).extracting(Citation::label).containsExactly("E3");
+        assertThat(answer.uncitedSentences()).isZero();
+    }
+
+    @Test
+    void citationOnNextLineDoesNotAttachToPreviousSentence() {
+        ParsedAnswer answer = parser.parse("甲。\n[E1]乙。", prompt(1));
+        assertThat(answer.sentences().get(0).citations()).isEmpty();
+        assertThat(answer.sentences().getLast().citations()).hasSize(1);
+    }
+
+    @Test
+    void orderedListMarkerIsNotAnUncitedSentence() {
+        ParsedAnswer answer = parser.parse("1. 甲[E1]。\n2. 乙[E2]。", prompt(2));
+        assertThat(answer.contentSentences()).isEqualTo(2);
+        assertThat(answer.uncitedSentences()).isZero();
     }
 
     @Test

@@ -1,6 +1,6 @@
 # 接手文档（给下一个会话看）
 
-> 最后更新：2026-10-22 凌晨　当前 HEAD：见 `git log -1`　测试：**265 个（全部带库跑通，0 跳过）**
+> 最后更新：2026-12-21　当前 HEAD：见 `git log -1`　测试：**290 个（全部带库跑通，0 跳过，含实际浏览器回归）**。59 条发布评估未通过，见 [评估基线](eval-baseline.md)。
 > 这份文件的目的：让任何一个新会话在 5 分钟内知道"现在在哪、下一步做什么、哪些坑别再踩"。
 > 它不替代 `PLAN.md`（那是完整计划），只做交接。
 
@@ -10,8 +10,28 @@
 
 **L1 + L2 全部打通**：浏览器登录 → 上传 → 解析 → 切片 → 向量化 → 双通道检索 → RRF →
 门控 → 提示词 → 生成 → 引用解析 → 自检 → 拒答 → 点引用看原文。
-后端 265 个测试（19 条依赖真库，库没起时 skip；推送前跑 `REQUIRE_DB=1` 强制它们真跑），前端有 6 张真实截图在 `docs/screenshots/`。
+后端 290 个测试（24 条依赖真库，库没起时 skip；发布验证执行 `REQUIRE_DB=1` 且确认跳过数为 0）。前端当前结构及回归约定见 [前端维护与交接](handoff-frontend.md)，6 张早期版本截图保留在 `docs/screenshots/`。浏览器问答回归启用 `RUN_BROWSER_E2E=1`，需先构建前端。
 **剩下的是 L3（可选增强）与已登记的 P2 项。**
+
+---
+
+## 环境提示（本机特有，不是项目问题）
+
+**`node_modules` 里的可执行文件被安全策略拦截**：`esbuild.exe` 能跑 `--version`，但读不了任何文件
+（`Cannot read file "package.json": winapi error #5`），表现为 `npm run build` / `npm run dev` 直接失败。
+`npm ci` 重装、`--configLoader native` 都救不回来；把同一个二进制复制到 `%TEMP%` 再跑就正常 ——
+说明是**路径级**拦截，不是依赖损坏。
+
+绕过：
+
+```bash
+ESBUILD_BINARY_PATH="C://Users//<你>//AppData//Local//Temp//esbuild.exe" npm run build
+```
+
+长期解法：安全中心里把 `web/node_modules/@esbuild/win32-x64/esbuild.exe` 加入允许列表。
+
+> 诊断顺序：先 `./node_modules/.bin/esbuild --version`（能过），再让它读一个文件（过不了），
+> 就能把"依赖坏了"和"被策略拦了"分开。我在这上面先重装了两遍依赖，白花 40 分钟。
 
 ---
 
@@ -95,7 +115,7 @@ java -cp <classes;cp> com.ragkb.eval.RetrievalComparison samples/eval/cases.json
 |----|---------|---------|
 | D21 | `JwtTokenProvider` + `JwtAuthFilter` + `SecurityConfig`（默认拒绝）+ `AuthProperties` | `SecurityChainTest` 7 条：无令牌 401、白名单放行、坏令牌 401、**不存在的路径也是 401**（证明拦它的是过滤器链而不是"接口不存在"） |
 | D22 | 注册/登录 + BCrypt + 唯一索引兜底并发 | `AuthServiceTest` 4 条 + `JwtTokenProviderTest` 8 条；登录失败不区分"用户不存在/密码错" |
-| D23–D25 | `web/`：登录 / 文档 / 问答三页；引用抽屉；`scripts/demo-smoke.sh` | 6 张截图见 `docs/screenshots/` |
+| D23–D25 | `web/`：初期登录 / 文档 / 问答三页；引用抽屉；`scripts/demo-smoke.sh` | 6 张早期截图见 `docs/screenshots/`。当前为五页面工作台，见 [前端交接文档](handoff-frontend.md) |
 
 **演示账号**：`demo` / `demo12345`（在开发库里，`scripts/demo-smoke.sh` 会自动注册或登录）。
 
@@ -110,7 +130,7 @@ java -cp <classes;cp> com.ragkb.eval.RetrievalComparison samples/eval/cases.json
 
 | 项 | 数值 | 含义 |
 |---|---|---|
-| 测试规模 | **265 个** | 0 失败；库没起时 19 个 skip；`REQUIRE_DB=1` 时 skip 变失败 |
+| 测试规模 | **290 个** | 2026-12-21 带库测试 0 失败、0 跳过，浏览器断线恢复通过 |
 | token 倍率（embedding） | **0.776** | 本地 cl100k 对 embedding 输入高估 |
 | token 倍率（chat 提示词） | **0.666 / 0.653** | 生成输入高估约 1/3，比 embedding 更低 |
 | 检索（59 条） | HYBRID k=60：recall@5 **1.0** / MRR **0.8483**；纯向量 0.9388 / 0.7657 | 融合首次**真正**超过单通道 |

@@ -36,6 +36,14 @@ public class QaRecordEntity {
 
     private Integer checkCompletionTokens;
 
+    private Integer checkAttempts;
+
+    private Integer checkInvalidOutputs;
+
+    private Integer checkInvalidIndexOutputs;
+
+    private Boolean streamDisconnected;
+
     /** 检索耗时(含两路并行与融合)。 */
     private Integer retrievalMs;
 

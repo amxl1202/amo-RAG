@@ -1,397 +1,184 @@
 <script setup>
-/**
- * 运行指标面板(改进清单 2.3,后端 GET /api/metrics/summary 已就绪)。
- *
- * 设计要点:数字本身没有判断力 —— 拒答率必须和评估基线并排放,
- * 否则这个面板只是一排好看的数。基线来自 docs/eval-baseline.md(约 17%),
- * 超出基线通常说明用户问的问题超出语料范围,而不是系统坏了。
- */
-import { computed, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api'
 
+const days = ref(7)
 const summary = ref(null)
 const loading = ref(false)
-const days = ref(7)
+const error = ref('')
+let requestId = 0
 
-// 评估基线(docs/eval-baseline.md):离线评估集上的拒答率约 17%
-const BASELINE_REFUSAL_RATE = 0.17
+const num = value => value == null ? '—' : Number(value).toLocaleString('zh-CN')
+const pct = value => value == null ? '—' : (value * 100).toFixed(1) + '%'
+const ms = value => value == null ? '—' : Math.round(value).toLocaleString('zh-CN') + ' ms'
+const yuan = value => value == null ? '—' : '¥' + Number(value).toFixed(value < .01 ? 4 : 2)
+const proportion = (value, total) => (total > 0 ? Math.max(0, Math.min(100, value / total * 100)) : 0) + '%'
 
-const pct = (v) => {
-  if (v === null || v === undefined) return '-'
-  const ratio = v <= 1 ? v * 100 : v
-  return `${ratio.toFixed(1)}%`
-}
-
-const ms = (v) => (v === null || v === undefined ? '-' : `${Number(v).toLocaleString()} ms`)
-
-const yuan = (v) => {
-  if (v === null || v === undefined) return '-'
-  return `¥${v < 0.01 ? v.toFixed(4) : v.toFixed(2)}`
-}
-
-const num = (v) => (v === null || v === undefined ? '-' : Number(v).toLocaleString())
-
-const refusalRatePct = computed(() => {
-  if (!summary.value || summary.value.refusalRate === null || summary.value.refusalRate === undefined) {
-    return null
-  }
-  return summary.value.refusalRate <= 1 ? summary.value.refusalRate * 100 : summary.value.refusalRate
-})
-
-/* 拒答率对照基线的结论:给数字一句话解释,别让用户自己猜 */
-const refusalVerdict = computed(() => {
-  if (refusalRatePct.value === null) return null
-  const diff = refusalRatePct.value - BASELINE_REFUSAL_RATE * 100
-  if (diff > 5) {
-    return { tone: 'warn', text: '线上明显高于基线，通常说明用户问的问题超出语料范围——检查文档覆盖面，或引导用户换更贴近材料的问题。' }
-  }
-  if (diff < -5) {
-    return { tone: 'ok', text: '低于评估基线。若样本量还少，这个数字未必稳定；问题偏简单时也会偏低。' }
-  }
-  return { tone: 'ok', text: '与评估基线接近，门控行为符合预期。' }
-})
-
-const topCards = computed(() => {
+const outcomes = computed(() => {
   const s = summary.value
-  if (!s) return []
-  return [
-    { value: num(s.total), label: `总题数 · 近 ${days.value} 天` },
-    { value: pct(s.refusalRate), label: `拒答率（基线约 ${Math.round(BASELINE_REFUSAL_RATE * 100)}%）` },
-    { value: ms(s.p95AnswerMs), label: 'P95 回答耗时' },
-    { value: yuan(s.avgCostPerQuestionYuan), label: '单题成本' },
-  ]
+  return s ? [
+    { title: '有依据', value: s.answered, color: '#2d806d' },
+    { title: '拒答', value: s.refused, color: '#bb924f' },
+    { title: '服务异常', value: s.failed, color: '#b85658' },
+  ] : []
 })
-
-const detailRows = computed(() => {
+const latencies = computed(() => {
   const s = summary.value
-  if (!s) return []
-  return [
-    { group: '分状态计数', rows: [
-      { k: '有依据（ANSWERED）', v: num(s.answered) },
-      { k: '已拒答（REFUSED）', v: num(s.refused) },
-      { k: '服务异常（FAILED）', v: num(s.failed) },
-      { k: '失败率', v: pct(s.failureRate) },
-    ] },
-    { group: '延迟分位', rows: [
-      { k: '检索 P50 / P95', v: `${ms(s.p50RetrievalMs)} / ${ms(s.p95RetrievalMs)}` },
-      { k: '回答 P50 / P95（含自检）', v: `${ms(s.p50AnswerMs)} / ${ms(s.p95AnswerMs)}` },
-    ] },
-    { group: 'Token 与成本', rows: [
-      { k: '生成提示 token（累计）', v: num(s.generationPromptTokens) },
-      { k: '自检提示 token（累计）', v: num(s.checkPromptTokens) },
-      { k: '总 token', v: num(s.totalTokens) },
-      { k: '平均引用条数', v: s.avgCitations === null || s.avgCitations === undefined ? '-' : s.avgCitations.toFixed(1) },
-      { k: '估算总成本', v: yuan(s.estimatedCostYuan) },
-    ] },
-  ]
+  return s ? [
+    { title: '检索 P50', value: s.p50RetrievalMs, color: '#8dbab2' },
+    { title: '检索 P95', value: s.p95RetrievalMs, color: '#2d806d' },
+    { title: '回答 P50', value: s.p50AnswerMs, color: '#96acba' },
+    { title: '回答 P95', value: s.p95AnswerMs, color: '#39647b' },
+  ] : []
+})
+const latencyMax = computed(() => Math.max(1, ...latencies.value.map(item => item.value)))
+const tokenParts = computed(() => {
+  const s = summary.value
+  return s ? [
+    { title: '生成输入', value: s.generationPromptTokens, color: '#2d806d' },
+    { title: '生成输出', value: s.generationCompletionTokens, color: '#83b7a7' },
+    { title: '自检输入', value: s.checkPromptTokens, color: '#39647b' },
+    { title: '自检输出', value: s.checkCompletionTokens, color: '#a5bdca' },
+  ] : []
 })
 
 async function refresh() {
+  const id = ++requestId
   loading.value = true
+  error.value = ''
+  summary.value = null
   try {
-    summary.value = await api.metricsSummary(days.value)
+    const result = await api.metricsSummary(days.value)
+    if (id === requestId) summary.value = result
   } catch (e) {
-    ElMessage.error(e.message)
+    if (id === requestId) error.value = e.message
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
-
-function pickDays(d) {
-  days.value = d
+function changeDays(value) {
+  if (days.value === value) return
+  days.value = value
   refresh()
 }
-
 onMounted(refresh)
+onUnmounted(() => { requestId++ })
 </script>
 
 <template>
-  <div class="page metrics-page">
-    <!-- ── 页头 ── -->
-    <div class="metrics-head">
-      <div>
-        <h2 class="metrics-head__title">运行指标</h2>
-        <p class="metrics-head__sub">
-          口径由后端统一给出：回答耗时含"生成 + 自检"两次调用，成本按 token 估算。
-        </p>
-      </div>
-      <div class="days-switch">
-        <button
-          v-for="d in [1, 7, 30]"
-          :key="d"
-          class="days-btn"
-          :class="{ active: days === d }"
-          @click="pickDays(d)"
-        >
-          {{ d }} 天
-        </button>
-      </div>
-    </div>
-
-    <div v-loading="loading" class="metrics-body">
-      <!-- ── 空态 ── -->
-      <div v-if="summary && !summary.total" class="metrics-empty card">
-        <p>最近 {{ days }} 天还没有提问记录。去问答页问几个问题，这里就会有数。</p>
-      </div>
-
-      <template v-else-if="summary">
-        <!-- ── 四个数字卡 ── -->
-        <div class="stat-bar">
-          <div v-for="card in topCards" :key="card.label" class="stat-card">
-            <span class="stat-card__value">{{ card.value }}</span>
-            <span class="stat-card__label">{{ card.label }}</span>
-          </div>
+  <div class="page">
+    <header class="page-head">
+      <div><h1>运行指标</h1><p>跟踪问答结果、响应时间、模型消耗和自检恢复情况。</p></div>
+      <div class="toolbar">
+        <div class="range" role="group" aria-label="统计时间范围">
+          <button v-for="n in [1, 7, 30]" :key="n" :aria-pressed="days === n" :class="{ active: days === n }" @click="changeDays(n)">{{ n === 1 ? '近 1 天' : '近 ' + n + ' 天' }}</button>
         </div>
-
-        <!-- ── 拒答率对照基线 ── -->
-        <div
-          v-if="refusalVerdict"
-          class="baseline-card"
-          :class="`baseline-card--${refusalVerdict.tone}`"
-        >
-          <div class="baseline-card__icon">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2 20h20" /><path d="M5 20V12" /><path d="M12 20V6" /><path d="M19 20v-9" />
-            </svg>
+        <button class="btn small" :disabled="loading" @click="refresh()">↻ 刷新</button>
+      </div>
+    </header>
+    <div v-if="error" class="error-bar" role="alert">{{ error }}<button class="btn small" @click="refresh">重试</button></div>
+    <div v-else-if="loading" class="panel empty" role="status">正在加载近 {{ days }} 天的指标…</div>
+    <template v-else-if="summary">
+      <p v-if="!summary.total" class="panel empty no-data">当前时间范围内暂无问答记录，产生问答后将在这里显示统计。</p>
+      <section class="headline-grid" aria-label="核心指标">
+        <div class="panel metric"><span>问答总数</span><strong>{{ num(summary.total) }}</strong><small>近 {{ days }} 天</small></div>
+        <div class="panel metric"><span>拒答率</span><strong>{{ summary.total ? pct(summary.refusalRate) : '—' }}</strong><small>{{ num(summary.refused) }} 条拒答</small></div>
+        <div class="panel metric"><span>P95 回答耗时</span><strong>{{ summary.total ? ms(summary.p95AnswerMs) : '—' }}</strong><small>生成与自检</small></div>
+        <div class="panel metric"><span>单题估算成本</span><strong>{{ summary.total ? yuan(summary.avgCostPerQuestionYuan) : '—' }}</strong><small>累计 {{ yuan(summary.estimatedCostYuan) }}</small></div>
+      </section>
+      <div class="metrics-grid">
+        <section class="panel chart-panel">
+          <div class="chart-head"><h2>问答结果分布</h2><span>共 {{ num(summary.total) }} 题</span></div>
+          <div class="outcome-value">{{ summary.total ? pct(summary.answered / summary.total) : '—' }}<span>有依据</span></div>
+          <div class="stacked" aria-hidden="true">
+            <div v-for="item in outcomes" :key="item.title" :style="{ width: proportion(item.value, summary.total), background: item.color }"></div>
           </div>
-          <div>
-            <p class="baseline-card__title">
-              线上拒答率 {{ refusalRatePct.toFixed(1) }}% vs 评估基线约 {{ Math.round(BASELINE_REFUSAL_RATE * 100) }}%
-            </p>
-            <p class="baseline-card__text">{{ refusalVerdict.text }}</p>
-          </div>
-        </div>
-
-        <!-- ── 明细 ── -->
-        <div class="card detail-card">
-          <section v-for="group in detailRows" :key="group.group" class="detail-group">
-            <h3 class="detail-group__title">{{ group.group }}</h3>
-            <div class="detail-grid">
-              <div v-for="row in group.rows" :key="row.k" class="detail-row">
-                <span class="detail-row__k">{{ row.k }}</span>
-                <span class="detail-row__v">{{ row.v }}</span>
-              </div>
+          <div v-for="item in outcomes" :key="item.title" class="legend-row"><span><i :style="{ background: item.color }"></i>{{ item.title }}</span><strong>{{ num(item.value) }}</strong><span>{{ summary.total ? pct(item.value / summary.total) : '—' }}</span></div>
+          <p class="note">离线评估集的预设拒答题占 10/59（约 17%），实际问题分布可能不同。</p>
+        </section>
+        <section class="panel chart-panel">
+          <div class="chart-head"><h2>服务延迟</h2><span>毫秒 · 同一刻度</span></div>
+          <div class="latency-chart">
+            <div v-for="item in latencies" :key="item.title" class="latency-row">
+              <span>{{ item.title }}</span><div class="bar-track" aria-hidden="true"><i :style="{ width: proportion(item.value, latencyMax), background: item.color }"></i></div><strong>{{ summary.total ? ms(item.value) : '—' }}</strong>
             </div>
-          </section>
-        </div>
-      </template>
-    </div>
+          </div>
+          <p class="note">回答耗时包括生成与自检。P95 表示 95% 的记录在此耗时以内。</p>
+        </section>
+        <section class="panel chart-panel">
+          <div class="chart-head"><h2>自检与可靠性</h2><span>问题级统计</span></div>
+          <div class="quality-summary">
+            <div><span>最终失败率</span><strong>{{ summary.checkedQuestions ? pct(summary.checkFailureRate) : '—' }}</strong></div>
+            <div><span>重试成功率</span><strong>{{ summary.checkRetriedQuestions ? pct(summary.checkRetrySuccessRate) : '—' }}</strong></div>
+          </div>
+          <dl class="data-rows">
+            <div><dt>执行自检 / 最终失败</dt><dd>{{ num(summary.checkedQuestions) }} / {{ num(summary.checkFailedQuestions) }}</dd></div>
+            <div><dt>重试 / 恢复</dt><dd>{{ num(summary.checkRetriedQuestions) }} / {{ num(summary.checkRecoveredQuestions) }}</dd></div>
+            <div><dt>输出异常 / 其中序号异常</dt><dd>{{ num(summary.checkInvalidOutputQuestions) }} / {{ num(summary.checkInvalidIndexQuestions) }}</dd></div>
+            <div><dt>问答失败率</dt><dd>{{ summary.total ? pct(summary.failureRate) : '—' }}</dd></div>
+            <div><dt>平均引用条数</dt><dd>{{ summary.total ? Number(summary.avgCitations).toFixed(1) : '—' }}</dd></div>
+          </dl>
+        </section>
+        <section class="panel chart-panel">
+          <div class="chart-head"><h2>模型消耗</h2><span>累计 token</span></div>
+          <div class="outcome-value">{{ num(summary.totalTokens) }}<span>token</span></div>
+          <div class="stacked" aria-hidden="true"><div v-for="part in tokenParts" :key="part.title" :style="{ width: proportion(part.value, summary.totalTokens), background: part.color }"></div></div>
+          <div class="token-legend">
+            <div v-for="part in tokenParts" :key="part.title"><span><i :style="{ background: part.color }"></i>{{ part.title }}</span><strong>{{ num(part.value) }}</strong></div>
+          </div>
+          <dl class="data-rows">
+            <div><dt>估算总成本</dt><dd>{{ yuan(summary.estimatedCostYuan) }}</dd></div>
+            <div><dt>断线问答数</dt><dd>{{ num(summary.disconnectedStreamQuestions) }}</dd></div>
+            <div><dt>断线问答 token（含断线前）</dt><dd>{{ num(summary.disconnectedStreamTokens) }}</dd></div>
+          </dl>
+        </section>
+      </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
-.metrics-page {
-  padding-top: 28px;
-}
-
-.metrics-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 20px;
-}
-
-.metrics-head__title {
-  margin: 0 0 4px;
-  font-size: 1.3rem;
-  font-weight: 800;
-  color: var(--text-primary);
-}
-
-.metrics-head__sub {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 0.82rem;
-  max-width: 640px;
-}
-
-/* 时间范围切换(与登录页/侧边栏同一套胶囊语言) */
-.days-switch {
-  display: inline-flex;
-  gap: 4px;
-  background: var(--surface-muted);
-  border-radius: 10px;
-  padding: 3px;
-  flex-shrink: 0;
-}
-
-.days-btn {
-  padding: 5px 14px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-  transition: all 0.15s ease;
-}
-
-.days-btn.active {
-  background: #fff;
-  color: var(--brand-primary);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
-}
-
-.metrics-body {
-  min-height: 200px;
-}
-
-/* 空态 */
-.metrics-empty {
-  padding: 40px;
-  text-align: center;
-  color: var(--text-muted);
-  font-size: 0.85rem;
-}
-
-/* 四个数字卡(与文档页统计条同一套样式) */
-.stat-bar {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.stat-card {
-  background: #fff;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  padding: 14px 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  box-shadow: var(--shadow-xs);
-}
-
-.stat-card__value {
-  font-family: 'Poppins', sans-serif;
-  font-size: 1.35rem;
-  font-weight: 700;
-  color: var(--text-primary);
-  line-height: 1.2;
-}
-
-.stat-card__label {
-  font-size: 0.72rem;
-  color: var(--text-muted);
-  letter-spacing: 0.04em;
-}
-
-/* 拒答率对照基线 */
-.baseline-card {
-  display: flex;
-  gap: 14px;
-  padding: 16px 18px;
-  border-radius: var(--radius-md);
-  margin-bottom: 16px;
-}
-
-.baseline-card--warn {
-  background: rgba(245, 158, 11, 0.05);
-  border: 1px solid rgba(245, 158, 11, 0.25);
-}
-
-.baseline-card--warn .baseline-card__icon {
-  background: rgba(245, 158, 11, 0.12);
-  color: #b45309;
-}
-
-.baseline-card--ok {
-  background: rgba(16, 185, 129, 0.04);
-  border: 1px solid rgba(16, 185, 129, 0.2);
-}
-
-.baseline-card--ok .baseline-card__icon {
-  background: rgba(16, 185, 129, 0.1);
-  color: #059669;
-}
-
-.baseline-card__icon {
-  flex-shrink: 0;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.baseline-card__title {
-  font-family: 'Poppins', 'Noto Sans SC', sans-serif;
-  font-size: 0.9rem;
-  font-weight: 700;
-  color: var(--text-primary);
-  margin-bottom: 4px;
-}
-
-.baseline-card__text {
-  margin: 0;
-  font-size: 0.8rem;
-  line-height: 1.6;
-  color: var(--text-secondary);
-}
-
-/* 明细 */
-.detail-card {
-  padding: 20px 24px;
-}
-
-.detail-group + .detail-group {
-  margin-top: 18px;
-  padding-top: 18px;
-  border-top: 1px dashed var(--border-default);
-}
-
-.detail-group__title {
-  margin: 0 0 10px;
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--text-muted);
-  letter-spacing: 0.06em;
-}
-
-.detail-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px 24px;
-}
-
-.detail-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 0;
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.detail-row__k {
-  color: var(--text-secondary);
-  font-size: 0.8rem;
-}
-
-.detail-row__v {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--text-primary);
-  white-space: nowrap;
-}
-
-/* ── 响应式 ── */
-@media (max-width: 768px) {
-  .stat-bar {
-    grid-template-columns: repeat(2, 1fr);
-  }
-
-  .metrics-head {
-    flex-direction: column;
-  }
-
-  .detail-grid {
-    grid-template-columns: 1fr;
-  }
-}
+.toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.range { display: flex; border: 1px solid var(--line); padding: 3px; background: white; border-radius: 7px; }
+.range button { border: 0; border-radius: 5px; padding: 7px 12px; color: var(--muted); background: transparent; font-size: .82rem; white-space: nowrap; }
+.range button.active { background: var(--accent-soft); color: var(--accent); font-weight: 700; }
+.no-data { margin-bottom: 18px; padding: 18px; }
+.headline-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 15px; margin-bottom: 20px; }
+.metric { padding: 21px; display: flex; flex-direction: column; gap: 11px; }
+.metric > span { color: var(--muted); font-size: .84rem; font-weight: 600; }
+.metric strong { color: var(--ink); font-size: clamp(21px,2.3vw,32px); font-variant-numeric: tabular-nums; letter-spacing: -.035em; white-space: nowrap; }
+.metric small { color: var(--muted); font-size: .77rem; }
+.metrics-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 18px; }
+.chart-panel { padding: 23px; min-width: 0; }
+.chart-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-bottom: 22px; flex-wrap: wrap; }
+.chart-head h2 { font-size: 1.1rem; font-weight: 650; }
+.chart-head > span { color: var(--muted); font-size: .78rem; }
+.outcome-value { display: flex; align-items: baseline; gap: 9px; font-weight: 700; font-size: 30px; line-height: 1; letter-spacing: -.035em; font-variant-numeric: tabular-nums; }
+.outcome-value span { font-size: .8rem; color: var(--muted); font-weight: 500; letter-spacing: normal; }
+.stacked { display: flex; height: 16px; border-radius: 5px; overflow: hidden; background: #e8efee; margin: 17px 0; }
+.stacked div { flex-shrink: 0; }
+.legend-row { display: grid; grid-template-columns: minmax(100px,1fr) 1fr 72px; align-items: center; gap: 8px; font-size: .86rem; padding: 9px 0; border-bottom: 1px solid #e8eeee; }
+.legend-row > span:first-child, .token-legend span { display: flex; align-items: center; gap: 7px; }
+.legend-row > span:last-child { color: var(--muted); text-align: right; }
+.legend-row strong, .token-legend strong { text-align: right; font-variant-numeric: tabular-nums; }
+.legend-row i, .token-legend i { width: 9px; height: 9px; border-radius: 2px; flex-shrink: 0; }
+.note { color: var(--muted); font-size: .79rem; line-height: 1.7; margin-top: 16px; }
+.latency-chart { display: grid; gap: 19px; padding: 10px 0 16px; }
+.latency-row { display: grid; grid-template-columns: 67px minmax(0,1fr) 85px; align-items: center; gap: 10px; font-size: .8rem; }
+.latency-row strong { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bar-track { height: 13px; background: #eef2f2; border-radius: 4px; overflow: hidden; }
+.bar-track i { display: block; height: 100%; border-radius: 4px; }
+.quality-summary { display: grid; grid-template-columns: repeat(2,1fr); gap: 10px; margin-bottom: 11px; }
+.quality-summary div { display: grid; gap: 8px; background: #f4f8f6; border-radius: 7px; padding: 14px; }
+.quality-summary span { color: var(--muted); font-size: .8rem; }
+.quality-summary strong { font-size: 26px; font-variant-numeric: tabular-nums; }
+.data-rows { margin: 0; }
+.data-rows div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; border-bottom: 1px solid #e8eeee; font-size: .84rem; }
+.data-rows div:last-child { border: 0; padding-bottom: 0; }
+.data-rows dt { color: var(--muted); }
+.data-rows dd { margin: 0; font-weight: 650; flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+.token-legend { display: grid; gap: 12px 16px; grid-template-columns: repeat(2,minmax(0,1fr)); font-size: .82rem; padding: 1px 0 10px; }
+.token-legend div { display: flex; justify-content: space-between; gap: 7px; align-items: center; }
+@media (max-width: 1120px) { .headline-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .metrics-grid { grid-template-columns: 1fr; } }
+@media (max-width: 520px) { .metric { padding: 15px; } .chart-panel { padding: 18px; } .headline-grid { gap: 10px; } .token-legend { grid-template-columns: 1fr; } .latency-row { grid-template-columns: 65px minmax(0,1fr) 73px; gap: 7px; } }
 </style>

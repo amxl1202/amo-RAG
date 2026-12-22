@@ -73,7 +73,7 @@ class QaServiceTest {
     @Test
     @DisplayName("正常路径:检索 → 生成 → 解析 → 自检,答案带引用")
     void answeredPath() {
-        ScriptedModel model = new ScriptedModel("结论是这样的[E1]。", "{\"unsupported\":[]}");
+        ScriptedModel model = new ScriptedModel("结论是这样的[E1]。", "{\"unsupported\":[],\"conflict\":false}");
         QaService service = service(
                 (q, limit, tenantId) -> List.of(chunk(1, "材料正文甲。", 0.72)),
                 (q, limit, tenantId) -> List.of(chunk(1, "材料正文甲。", 4.0)),
@@ -138,7 +138,7 @@ class QaServiceTest {
     @Test
     @DisplayName("自检把唯一的句子剔掉:整体拒答,引用列表清空")
     void unsupportedEverythingRefuses() {
-        ScriptedModel model = new ScriptedModel("编的结论[E1]。", "{\"unsupported\":[1]}");
+        ScriptedModel model = new ScriptedModel("编的结论[E1]。", "{\"unsupported\":[1],\"conflict\":false}");
         QaService service = service(
                 (q, limit, tenantId) -> List.of(chunk(1, "材料正文甲。", 0.72)),
                 (q, limit, tenantId) -> List.of(),
@@ -166,12 +166,13 @@ class QaServiceTest {
 
         assertThat(answer.status()).isEqualTo(QaAnswer.Status.FAILED);
         assertThat(answer.text()).isEmpty();
+        assertThat(answer.retryable()).isTrue();
     }
 
     @Test
     @DisplayName("单通道降级照常作答,但把降级标记带出来")
     void degradedChannelIsReported() {
-        ScriptedModel model = new ScriptedModel("结论[E1]。", "{\"unsupported\":[]}");
+        ScriptedModel model = new ScriptedModel("结论[E1]。", "{\"unsupported\":[],\"conflict\":false}");
         QaService service = service(
                 (q, limit, tenantId) -> List.of(chunk(1, "材料正文甲。", 0.72)),
                 (q, limit, tenantId) -> {
@@ -188,7 +189,7 @@ class QaServiceTest {
     @Test
     @DisplayName("编造的编号被剔除,但编号清单透传给上层")
     void unknownLabelsAreSurfaced() {
-        ScriptedModel model = new ScriptedModel("真话[E1]。假话[E9]。", "{\"unsupported\":[]}");
+        ScriptedModel model = new ScriptedModel("真话[E1]。假话[E9]。", "{\"unsupported\":[],\"conflict\":false}");
         QaService service = service(
                 (q, limit, tenantId) -> List.of(chunk(1, "材料正文甲。", 0.72)),
                 (q, limit, tenantId) -> List.of(),
@@ -197,7 +198,7 @@ class QaServiceTest {
         QaAnswer answer = ask(service, "问题");
 
         assertThat(answer.unknownLabels()).containsExactly("E9");
-        assertThat(answer.text()).doesNotContain("E9").contains("[E1]");
+        assertThat(answer.text()).doesNotContain("E9", "假话").contains("[E1]");
     }
 
     @Test
@@ -222,7 +223,7 @@ class QaServiceTest {
     @DisplayName("自检删掉一句后,引用列表必须同步缩水 —— 不能留下正文里已不存在的编号")
     void droppedSentenceTakesItsCitationWithIt() {
         // 第一句是唯一携带 E1 的句子,自检把它删掉;第二句带 E2 保留
-        ScriptedModel model = new ScriptedModel("第一句[E1]。第二句[E2]。", "{\"unsupported\":[1]}");
+        ScriptedModel model = new ScriptedModel("第一句[E1]。第二句[E2]。", "{\"unsupported\":[1],\"conflict\":false}");
         List<ScoredChunk> hits = List.of(
                 chunk(1, "材料正文甲。", 0.72),
                 chunk(2, "材料正文乙。", 0.71));
@@ -243,7 +244,7 @@ class QaServiceTest {
     @Test
     @DisplayName("流式路径的定稿与逐字增量都在,且引用与非流式一致")
     void streamingEmitsDeltasAndSameFinalAnswer() {
-        ScriptedModel model = new ScriptedModel("第一句[E1]。", "{\"unsupported\":[]}");
+        ScriptedModel model = new ScriptedModel("第一句[E1]。", "{\"unsupported\":[],\"conflict\":false}");
         List<ScoredChunk> hits = List.of(chunk(1, "材料正文甲。", 0.72));
         QaService service = service(
                 (q, limit, tenantId) -> hits,
@@ -257,5 +258,46 @@ class QaServiceTest {
         // 假模型没有流式能力,走默认实现:整段一次给完,调用方看到的仍是"文本在增长"
         assertThat(streamed.toString()).isEqualTo("第一句[E1]。");
         assertThat(answer.citations()).extracting(Citation::label).containsExactly("E1");
+    }
+
+    @Test
+    @DisplayName("自检失效时状态为 FAILED,生成消耗仍计入用量")
+    void invalidCheckFailsWithoutPublishingAnswer() {
+        ScriptedModel model = new ScriptedModel("甲[E1]。", "{\"unsupported\":[]}", "{\"unsupported\":[]}");
+        QaService service = service((q, limit, tenant) -> List.of(chunk(1, "甲", 0.72)),
+                (q, limit, tenant) -> List.of(), model);
+        QaAnswer answer = ask(service, "问题");
+        assertThat(answer.status()).isEqualTo(QaAnswer.Status.FAILED);
+        assertThat(answer.reason()).isEqualTo(EvidenceEvaluator.Reason.CHECK_UNAVAILABLE);
+        assertThat(answer.text()).isEmpty();
+        assertThat(answer.citations()).isEmpty();
+        assertThat(answer.totalTokens()).isEqualTo(360);
+        assertThat(answer.retryable()).isTrue();
+    }
+
+    @Test
+    void successfulSelfCheckRetryDoesNotRegenerateAnswer() {
+        ScriptedModel model = new ScriptedModel("甲[E1]。", "{\"unsupported\":[]}", "{\"unsupported\":[],\"conflict\":false}");
+        QaService service = service((q, limit, tenant) -> List.of(chunk(1, "甲", 0.72)),
+                (q, limit, tenant) -> List.of(), model);
+        QaAnswer answer = ask(service, "问题");
+        assertThat(answer.status()).isEqualTo(QaAnswer.Status.ANSWERED);
+        assertThat(answer.text()).isEqualTo("甲[E1]。");
+        assertThat(answer.verdict().checkRetrySucceeded()).isTrue();
+        assertThat(answer.generationTokens()).isEqualTo(120);
+        assertThat(answer.totalTokens()).isEqualTo(360);
+    }
+
+    @Test
+    @DisplayName("不可重试的生成异常应保留 retryable:false")
+    void nonRetryableGenerationFailure() {
+        ChatModel failing = (system, user) -> {
+            throw new ChatException("缺少密钥", false);
+        };
+        QaService service = service((q, limit, tenant) -> List.of(chunk(1, "甲", 0.72)),
+                (q, limit, tenant) -> List.of(), failing);
+        QaAnswer answer = ask(service, "问题");
+        assertThat(answer.status()).isEqualTo(QaAnswer.Status.FAILED);
+        assertThat(answer.retryable()).isFalse();
     }
 }

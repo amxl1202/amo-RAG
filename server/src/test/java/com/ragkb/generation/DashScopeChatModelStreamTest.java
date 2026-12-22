@@ -160,6 +160,18 @@ class DashScopeChatModelStreamTest {
     }
 
     @Test
+    @DisplayName("模型流提前 EOF 时部分答案不能成为定稿")
+    void truncatedStreamIsRetryableFailure() {
+        StreamingPoster poster = new StreamingPoster(List.of(chunk("未完成的答案")), 200, null);
+        DashScopeChatModel model = new DashScopeChatModel(properties(), poster);
+        assertThatThrownBy(() -> model.stream("系统", "用户", delta -> {
+        })).isInstanceOfSatisfying(ChatException.class, error -> {
+            assertThat(error.retryable()).isTrue();
+            assertThat(error.getMessage()).contains("结束标记前中断");
+        });
+    }
+
+    @Test
     @DisplayName("不支持流式的实现走默认实现:一次性给完,调用方无感")
     void defaultStreamFallsBackToComplete() {
         ChatModel oneShot = (system, user) -> new ChatResponse("整段答案", "fake", 10, 5, 1);

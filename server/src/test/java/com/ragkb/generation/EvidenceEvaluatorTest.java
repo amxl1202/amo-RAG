@@ -129,7 +129,7 @@ class EvidenceEvaluatorTest {
     @DisplayName("模型自己拒答时不再自检 —— 没有句子可判,再调一次只是白花钱")
     void modelRefusalSkipsSelfCheck() {
         ParsedAnswer parsed = new CitationParser().parse(PromptBuilder.INSUFFICIENT, prompt());
-        ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[]}");
+        ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[],\"conflict\":false}");
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, checker);
 
@@ -144,7 +144,7 @@ class EvidenceEvaluatorTest {
         ParsedAnswer parsed = new CitationParser().parse("第一句[E1]。第二句[E2]。", prompt());
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
-                new ScriptedChecker("{\"unsupported\":[]}"));
+                new ScriptedChecker("{\"unsupported\":[],\"conflict\":false}"));
 
         assertThat(verdict.refuse()).isFalse();
         assertThat(verdict.kept()).isEqualTo(2);
@@ -158,7 +158,7 @@ class EvidenceEvaluatorTest {
         ParsedAnswer parsed = new CitationParser().parse("有支撑[E1]。编的[E2]。", prompt());
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
-                new ScriptedChecker("{\"unsupported\":[2]}"));
+                new ScriptedChecker("{\"unsupported\":[2],\"conflict\":false}"));
 
         assertThat(verdict.refuse()).isFalse();
         assertThat(verdict.text()).contains("有支撑").doesNotContain("编的");
@@ -172,7 +172,7 @@ class EvidenceEvaluatorTest {
         ParsedAnswer parsed = new CitationParser().parse("甲[E1]。乙[E2]。", prompt());
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
-                new ScriptedChecker("{\"unsupported\":[1,2]}"));
+                new ScriptedChecker("{\"unsupported\":[1,2],\"conflict\":false}"));
 
         assertThat(verdict.refuse()).isTrue();
         assertThat(verdict.reason()).isEqualTo(EvidenceEvaluator.Reason.UNSUPPORTED);
@@ -180,8 +180,8 @@ class EvidenceEvaluatorTest {
     }
 
     @Test
-    @DisplayName("自检调用失败时保留原答案并标记 unavailable —— 附加检查坏了不该让系统乱拒答")
-    void selfCheckFailureDegradesToKeepAnswer() {
+    @DisplayName("自检调用失败时封存未验证答案,保留故障及可重试状态")
+    void selfCheckFailureHasNoPublishableAnswer() {
         ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, failingChecker());
@@ -189,7 +189,10 @@ class EvidenceEvaluatorTest {
         assertThat(verdict.refuse()).isFalse();
         assertThat(verdict.unavailable()).isTrue();
         assertThat(verdict.reason()).isEqualTo(EvidenceEvaluator.Reason.CHECK_UNAVAILABLE);
-        assertThat(verdict.text()).isEqualTo("甲[E1]。");
+        assertThat(verdict.text()).isEmpty();
+        assertThat(verdict.keptLabels()).isEmpty();
+        assertThat(verdict.retryable()).isTrue();
+        assertThat(verdict.checkStats().attempts()).isEqualTo(1);
     }
 
     @Test
@@ -205,30 +208,45 @@ class EvidenceEvaluatorTest {
     }
 
     @Test
-    @DisplayName("越界的句子序号被忽略:模型数错句子不能删掉真答案")
-    void outOfRangeIndexIsIgnored() {
+    @DisplayName("越界的句子序号使自检失效")
+    void outOfRangeIndexInvalidatesCheck() {
         ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
-                new ScriptedChecker("{\"unsupported\":[7,0,-1]}"));
+                new ScriptedChecker("{\"unsupported\":[7,0,-1],\"conflict\":false}"));
 
         assertThat(verdict.refuse()).isFalse();
-        assertThat(verdict.kept()).isEqualTo(1);
+        assertThat(verdict.unavailable()).isTrue();
+        assertThat(verdict.kept()).isZero();
+        assertThat(verdict.checkStats()).isEqualTo(new EvidenceEvaluator.CheckStats(2, 2, 2));
     }
 
     @Test
     @DisplayName("自检提示词里带上材料与逐句文本,但句子不带编号")
     void selfCheckPromptCarriesMaterialsWithoutMarkers() {
         ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
-        ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[]}");
+        ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[],\"conflict\":false}");
 
         evaluator.verify(prompt(), parsed, checker);
 
         assertThat(checker.received).hasSize(1);
         assertThat(checker.received.get(0))
                 .contains("[E1] 《笔记.md》")
-                .contains("1. 甲");
+                .contains("1. 甲")
+                .contains("声明的来源: [E1]");
         assertThat(checker.received.get(0)).doesNotContain("1. 甲[E1]");
+    }
+
+    @Test
+    void declaredSourceIsPresentedBeforeOtherConflictContext() {
+        Prompt prompt = prompt();
+        ParsedAnswer parsed = new CitationParser().parse("事实[E3]。", prompt);
+        ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[],\"conflict\":false}");
+        evaluator.verify(prompt, parsed, checker);
+        String review = checker.received.getFirst();
+        assertThat(review.indexOf("[E3] 《笔记.md》")).isLessThan(review.indexOf("[E1] 《笔记.md》"));
+        assertThat(review).contains("第1条证据", "第2条证据", "第3条证据", "声明的来源: [E3]");
+        assertThat(review.split("第3条证据的正文", -1)).hasSize(2);
     }
 
     @Test
@@ -237,7 +255,7 @@ class EvidenceEvaluatorTest {
         ParsedAnswer parsed = new CitationParser().parse("甲[E1]。乙[E2]。", prompt());
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
-                new ScriptedChecker("```json\n{\"unsupported\": [2]}\n```"));
+                new ScriptedChecker("```json\n{\"unsupported\": [2],\"conflict\":false}\n```"));
 
         assertThat(verdict.refuse()).isFalse();
         assertThat(verdict.kept()).isEqualTo(1);
@@ -281,24 +299,99 @@ class EvidenceEvaluatorTest {
     }
 
     @Test
-    @DisplayName("自检输出里没有 conflict 字段时按'无冲突'处理 —— 老提示词必须继续可用")
-    void missingConflictFieldDefaultsToFalse() {
+    @DisplayName("缺少 conflict 字段无法证明材料无冲突")
+    void missingConflictFieldInvalidatesCheck() {
         ParsedAnswer parsed = new CitationParser().parse("阈值取 0.35 比较稳妥[E1]。", prompt());
         ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[]}");
 
         EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, checker);
 
         assertThat(verdict.refuse()).isFalse();
-        assertThat(verdict.reason()).isEqualTo(EvidenceEvaluator.Reason.NONE);
+        assertThat(verdict.reason()).isEqualTo(EvidenceEvaluator.Reason.CHECK_UNAVAILABLE);
+        assertThat(verdict.unavailable()).isTrue();
+        assertThat(verdict.checkTokens()).isEqualTo(120);
+        assertThat(checker.received).hasSize(2);
     }
 
     @Test
-    @DisplayName("conflict 解析容忍围栏、大小写与多余空白")
-    void conflictParsingIsTolerant() {
-        assertThat(EvidenceEvaluator.parseContradiction("```json\n{\"unsupported\":[],\"CONFLICT\": true}\n```")).isTrue();
-        assertThat(EvidenceEvaluator.parseContradiction("{\"unsupported\":[],\"conflict\": false}")).isFalse();
-        assertThat(EvidenceEvaluator.parseContradiction("{\"unsupported\":[]}")).isFalse();
-        assertThat(EvidenceEvaluator.parseContradiction("conflict")).isFalse();
-        assertThat(EvidenceEvaluator.parseContradiction(null)).isFalse();
+    @DisplayName("conflict 必须是 JSON 布尔值")
+    void conflictMustBeBoolean() {
+        ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
+        EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
+                new ScriptedChecker("{\"unsupported\":[],\"conflict\":\"false\"}"));
+        assertThat(verdict.unavailable()).isTrue();
+        assertThat(verdict.text()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("拒绝重复字段和连接在一起的多个 JSON 对象")
+    void ambiguousCheckOutputIsRejected() {
+        ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
+        for (String malformed : List.of(
+                "{\"unsupported\":[],\"conflict\":true,\"conflict\":false}",
+                "{\"unsupported\":[],\"conflict\":false} {}")) {
+            EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, new ScriptedChecker(malformed));
+            assertThat(verdict.unavailable()).isTrue();
+            assertThat(verdict.text()).isEmpty();
+        }
+    }
+
+    @Test
+    @DisplayName("即使模型自检通过,无有效引用的句子也不能发布")
+    void uncitedSentencesAreDropped() {
+        ParsedAnswer parsed = new CitationParser().parse("甲[E1]。无引用。假编号[E9]。", prompt());
+        EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed,
+                new ScriptedChecker("{\"unsupported\":[],\"conflict\":false}"));
+        assertThat(verdict.text()).isEqualTo("甲[E1]。");
+        assertThat(verdict.kept()).isEqualTo(1);
+        assertThat(verdict.dropped()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("整段没有合法引用时直接拒答")
+    void noValidCitationSkipsCheck() {
+        ParsedAnswer parsed = new CitationParser().parse("甲[E9]。", prompt());
+        ScriptedChecker checker = new ScriptedChecker("{\"unsupported\":[],\"conflict\":false}");
+        EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, checker);
+        assertThat(verdict.refuse()).isTrue();
+        assertThat(verdict.reason()).isEqualTo(EvidenceEvaluator.Reason.UNSUPPORTED);
+        assertThat(checker.received).isEmpty();
+        assertThat(verdict.checkStats().attempts()).isZero();
+    }
+
+    @Test
+    @DisplayName("缺字段或越界时只重跑自检,并累计失败与恢复两次的用量")
+    void checkRetryRecoversAndCountsTokens() {
+        ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
+        for (String malformed : List.of("{\"unsupported\":[]}", "{\"unsupported\":[9],\"conflict\":false}")) {
+            List<String> calls = new ArrayList<>();
+            ChatModel checker = (system, user) -> {
+                calls.add(user);
+                String output = calls.size() == 1 ? malformed : "{\"unsupported\":[],\"conflict\":false}";
+                return new ChatResponse(output, "checker", 50, 10, 5);
+            };
+            EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, checker);
+            assertThat(verdict.text()).isEqualTo("甲[E1]。");
+            assertThat(verdict.unavailable()).isFalse();
+            assertThat(verdict.checkRetrySucceeded()).isTrue();
+            assertThat(verdict.checkStats().attempts()).isEqualTo(2);
+            assertThat(verdict.checkStats().invalidOutputs()).isEqualTo(1);
+            assertThat(verdict.checkStats().invalidIndexOutputs()).isEqualTo(malformed.contains("9") ? 1 : 0);
+            assertThat(verdict.checkTokens()).isEqualTo(120);
+            assertThat(calls.get(1)).contains("上一轮校验结果无效", "声明的来源: [E1]");
+        }
+    }
+
+    @Test
+    void recoveredCheckCanStillRefuseContradictoryEvidence() {
+        ParsedAnswer parsed = new CitationParser().parse("甲[E1]。", prompt());
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        ChatModel checker = (system, user) -> new ChatResponse(
+                calls.incrementAndGet() == 1 ? "无效" : "{\"unsupported\":[],\"conflict\":true}",
+                "checker", 10, 5, 1);
+        EvidenceEvaluator.Verdict verdict = evaluator.verify(prompt(), parsed, checker);
+        assertThat(verdict.refuse()).isTrue();
+        assertThat(verdict.reason()).isEqualTo(EvidenceEvaluator.Reason.CONTRADICTORY_EVIDENCE);
+        assertThat(verdict.checkRetrySucceeded()).isTrue();
     }
 }

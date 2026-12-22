@@ -3,7 +3,11 @@ package com.ragkb.qa;
 import com.ragkb.auth.AuthPrincipal;
 import com.ragkb.common.ApiException;
 import com.ragkb.common.ApiResponse;
+import com.ragkb.generation.EvidenceEvaluator;
 import jakarta.validation.Valid;
+import java.util.concurrent.atomic.AtomicBoolean;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -21,6 +25,7 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @RestController
 @RequestMapping("/api/qa")
+@Slf4j
 public class QaController {
 
     /** 一次流式问答的最长挂起时间:生成 + 自检常态几秒,180 秒是兜底而非预期。 */
@@ -45,12 +50,6 @@ public class QaController {
     }
 
     /**
-     * 提问。
-     *
-     * <p>FAILED 单独转成 503:它意味着检索两路都挂了或模型调用失败,是"现在别重试太多次"
-     * 的服务端问题;而 REFUSED 是正常业务结果,仍然 200。
-     */
-    /**
      * 流式提问(SSE)。
      *
      * <h2>事件协议</h2>
@@ -61,23 +60,28 @@ public class QaController {
      * event: error  data: {"message":"...","retryable":true}
      * </pre>
      *
-     * <p>前三者都用 {@code id:} 编号,客户端断线后带 {@code Last-Event-ID} 调
+     * <p>这些事件都用 {@code id:} 编号,客户端断线后带 {@code lastEventId} 调
      * {@code GET /api/qa/stream/{streamId}} 补齐。之所以 delta 与 final 都推:
      * 生成几秒、自检还要一两秒,只推定稿等于放弃流式的意义;而只推 delta 又会让
      * "被删掉的句子"留在屏幕上 —— 两段式是唯一同时满足体感与可溯源的折中。
      */
     @PostMapping("/stream")
     public SseEmitter stream(@Valid @RequestBody QaRequest request,
-                             @org.springframework.security.core.annotation.AuthenticationPrincipal
-                             AuthPrincipal principal) {
+                             @AuthenticationPrincipal AuthPrincipal principal) {
         long tenantId = principal.tenantId();
-        String streamId = streamRegistry.open();
+        String streamId = streamRegistry.open(principal);
         SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MILLIS);
-        // 无论是正常完成、超时还是客户端断开,都标记结束:缓冲保留到 TTL,允许重连取结果
-        emitter.onCompletion(() -> streamRegistry.finish(streamId));
-        emitter.onTimeout(() -> streamRegistry.finish(streamId));
-        emitter.onError(error -> streamRegistry.finish(streamId));
-        streamExecutor.submit(() -> runStream(streamId, request.question(), tenantId, emitter));
+        AtomicBoolean connected = new AtomicBoolean(true);
+        // 连接的生命周期与问答任务独立:断线后仍完成这次生成、自检及埋点。
+        emitter.onCompletion(() -> connected.set(false));
+        emitter.onTimeout(() -> connected.set(false));
+        emitter.onError(error -> connected.set(false));
+        try {
+            streamExecutor.submit(() -> runStream(streamId, request.question(), tenantId, emitter, connected));
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            streamRegistry.finish(streamId);
+            throw new ApiException(503, "问答服务暂时不可用，请稍后再试");
+        }
         return emitter;
     }
 
@@ -86,18 +90,21 @@ public class QaController {
      *
      * <p>如果原流还在进行,补完历史后会再发一个 {@code replay-end} 事件并关闭连接 ——
      * 本实现不支持"接管进行中的流"(见 {@link QaStreamRegistry} 的类注释),
-     * 客户端据此决定是继续等还是重新提问。
+     * 客户端据此继续请求同一条流。
      */
     @GetMapping("/stream/{streamId}")
     public SseEmitter resume(@PathVariable String streamId,
-                             @RequestParam(defaultValue = "0") long lastEventId) {
+                             @RequestParam(defaultValue = "0") long lastEventId,
+                             @AuthenticationPrincipal AuthPrincipal principal) {
+        // 在创建 SSE 响应前检查归属,保证越权请求得到正常的 HTTP 404。
+        QaStreamRegistry.Replay replay = streamRegistry.replay(streamId, principal, lastEventId);
         SseEmitter emitter = new SseEmitter(30_000L);
         streamExecutor.submit(() -> {
             try {
-                for (QaStreamRegistry.Event event : streamRegistry.since(streamId, lastEventId)) {
+                for (QaStreamRegistry.Event event : replay.events()) {
                     emitter.send(toSse(event));
                 }
-                if (!streamRegistry.isFinished(streamId)) {
+                if (!replay.finished()) {
                     emitter.send(SseEmitter.event().name("replay-end")
                             .data(json(java.util.Map.of("streamId", streamId))));
                 }
@@ -110,49 +117,35 @@ public class QaController {
     }
 
     /** 真正跑一次问答并推送事件。全程单线程写 emitter,不需要额外同步。 */
-    private void runStream(String streamId, String question, long tenantId, SseEmitter emitter) {
+    void runStream(String streamId, String question, long tenantId, SseEmitter emitter,
+                   AtomicBoolean connected) {
+        QaAnswer answer = null;
         try {
-            send(emitter, streamId, "open", java.util.Map.of("streamId", streamId));
-            QaAnswer answer = qaService.ask(question, tenantId, delta -> {
-                try {
-                    send(emitter, streamId, "delta", java.util.Map.of("text", delta));
-                } catch (java.io.IOException e) {
-                    // 客户端断开:抛出以终止后续推送,避免继续为没人收的流烧 token
-                    throw new java.io.UncheckedIOException(e);
-                }
-            });
-            recordService.recordAsync(question, answer, tenantId);
+            send(emitter, connected, streamId, "open", java.util.Map.of("streamId", streamId));
+            answer = qaService.ask(question, tenantId, delta ->
+                    send(emitter, connected, streamId, "delta", java.util.Map.of("text", delta)));
             if (answer.status() == QaAnswer.Status.FAILED) {
-                send(emitter, streamId, "error",
-                        java.util.Map.of("message", "问答服务暂时不可用", "retryable", true));
+                send(emitter, connected, streamId, "error",
+                        java.util.Map.of("message", failureMessage(answer), "retryable", answer.retryable()));
             } else {
-                send(emitter, streamId, "final", QaResponse.from(answer));
+                send(emitter, connected, streamId, "final", QaResponse.from(answer));
             }
-            streamRegistry.finish(streamId);
-            emitter.complete();
         } catch (com.ragkb.generation.ChatException e) {
-            // ChatException 自己带 retryable 语义,不要硬编码成 true ——
-            // 前端据此决定"自动重试"还是"提示用户改问题",丢了它这个判断就没依据了
-            try {
-                send(emitter, streamId, "error",
-                        java.util.Map.of("message", "生成失败,请稍后重试", "retryable", e.retryable()));
-            } catch (Exception ignored) {
-                // 连接已断,没人收这个事件
-            }
-            streamRegistry.finish(streamId);
-            emitter.complete();
-        } catch (java.io.IOException | java.io.UncheckedIOException e) {
-            // 客户端已断开:静默结束,不写 error(没人收),但保留缓冲让重连能取到结果
-            streamRegistry.finish(streamId);
+            send(emitter, connected, streamId, "error",
+                    java.util.Map.of("message", "生成失败,请稍后重试", "retryable", e.retryable()));
         } catch (RuntimeException e) {
-            try {
-                send(emitter, streamId, "error",
-                        java.util.Map.of("message", "生成失败,请重试", "retryable", true));
-            } catch (Exception ignored) {
-                // 发送失败说明连接已断,同上
-            }
+            log.error("qa stream failed: id={}", streamId, e);
+            send(emitter, connected, streamId, "error",
+                    java.util.Map.of("message", "生成失败,请重试", "retryable", true));
+        } finally {
             streamRegistry.finish(streamId);
-            emitter.complete();
+            if (answer != null) {
+                // 定稿发送失败也计入断线会话;仍只写一次模型调用记录。
+                recordService.recordAsync(question, answer, tenantId, !connected.get());
+            }
+            if (connected.get()) {
+                emitter.complete();
+            }
         }
     }
 
@@ -162,13 +155,17 @@ public class QaController {
      * <p>顺序不能反:先推后写的话,推完到写缓冲之间如果客户端断了,
      * 重连就补不到这条事件 —— 而那恰恰是最需要补的 {@code final}。
      */
-    private void send(SseEmitter emitter, String streamId, String name, Object payload)
-            throws java.io.IOException {
+    private void send(SseEmitter emitter, AtomicBoolean connected, String streamId, String name, Object payload) {
         QaStreamRegistry.Event event = streamRegistry.append(streamId, name, json(payload));
-        // append 返回 null 说明缓冲已过期(30 秒后才可能),此时仍然把事件推给当前连接
-        emitter.send(event == null
-                ? SseEmitter.event().name(name).data(json(payload))
-                : toSse(event));
+        if (event == null || !connected.get()) {
+            return;
+        }
+        try {
+            emitter.send(toSse(event));
+        } catch (java.io.IOException | IllegalStateException e) {
+            // 断开的连接停止推送,事件仍写入缓冲;重连可取得完整定稿。
+            connected.set(false);
+        }
     }
 
     private static SseEmitter.SseEventBuilder toSse(QaStreamRegistry.Event event) {
@@ -181,16 +178,21 @@ public class QaController {
 
     @PostMapping
     public ApiResponse<QaResponse> ask(@Valid @RequestBody QaRequest request,
-                                       @org.springframework.security.core.annotation.AuthenticationPrincipal
-                                       AuthPrincipal principal) {
+                                       @AuthenticationPrincipal AuthPrincipal principal) {
         long tenantId = principal.tenantId();
         QaAnswer answer = qaService.ask(request.question(), tenantId);
         // 埋点放在这里而不是 QaService 里:评估跑批直接调 service,不该把 59 条固定用例
         // 混进线上流量,否则"线上拒答率"和"评估拒答率"再也分不开
         recordService.recordAsync(request.question(), answer, tenantId);
         if (answer.status() == QaAnswer.Status.FAILED) {
-            throw new ApiException(503, "问答服务暂时不可用,请稍后再试");
+            throw new ApiException(503, failureMessage(answer));
         }
         return ApiResponse.ok(QaResponse.from(answer));
+    }
+
+    private static String failureMessage(QaAnswer answer) {
+        return answer.reason() == EvidenceEvaluator.Reason.CHECK_UNAVAILABLE
+                ? "答案校验暂时不可用，未能生成定稿"
+                : "问答服务暂时不可用，请稍后再试";
     }
 }
