@@ -1,9 +1,7 @@
 package com.ragkb.document;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.ragkb.auth.AuthPrincipal;
 import com.ragkb.common.ApiResponse;
-import com.ragkb.document.mapper.DocumentMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -14,15 +12,12 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.util.List;
-
 @RestController
 @RequestMapping("/api/documents")
 @RequiredArgsConstructor
 public class DocumentController {
 
     private final DocumentService documentService;
-    private final DocumentMapper documentMapper;
     private final IngestService ingestService;
     private final VectorizeService vectorizeService;
 
